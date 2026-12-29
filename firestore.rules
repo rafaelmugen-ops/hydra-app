@@ -2,10 +2,14 @@ rules_version = '2';
 
 // Rede social da Hydra — segurança v2.10, perfil legado v2.12, teto de
 // 1000 expressões corrigido na v2.13 (loja/empréstimo voltaram a funcionar).
-// v2.58 (NÃO publicada ainda): correções DM/amizade/conquistas, facção só
-// com aprovação da gestão (pedidosFaccao), nick único sem reserva
-// (nicks/{nickKey}) e cargo do Sazon intocável. Publicar JUNTO com a
-// versão do app, depois de semear nicks/ com os membros atuais.
+// v2.58/v2.60 (publicada em 2026-12-29): correções DM/amizade/conquistas,
+// facção só com aprovação da gestão (pedidosFaccao), nick único sem reserva
+// (nicks/{nickKey}) e cargo do Sazon intocável.
+// Correção 2026-12-29 pós-lançamento: suspender/reativar recusados com
+// permission-denied — os ramos administrativos finais pagavam access
+// calls de economia/empréstimo e a normalização do ehSazon antes de
+// avaliar. Guardas baratas primeiro (uid/affectedKeys/nickKey), sem
+// mudar nenhuma permissão.
 // Cole no Console Firebase > Firestore Database > Regras, ou publique com a Firebase CLI.
 //
 // Princípios desta revisão:
@@ -125,8 +129,12 @@ service cloud.firestore {
     // informar o uid dele, trocar por comparação de uid (mais forte:
     // sobrevive a uma eventual troca de nick do próprio Sazon).
     function ehSazon(data) {
+      // nickKey presente (todos após a migração v2.60) dispensa a
+      // normalização cara (~55 replaces): só perfil legado sem nickKey
+      // paga esse custo. Correção 2026-12-29 (suspender recusado).
       return data.get('nickKey', '') == 'sazon'
-        || nickNormalizado(data.get('nick', '')) == 'sazon';
+        || (data.get('nickKey', '') == ''
+            && nickNormalizado(data.get('nick', '')) == 'sazon');
     }
 
     // ---- Auditoria: registro imutável das ações administrativas ----
@@ -153,15 +161,15 @@ service cloud.firestore {
     // A ação administrativa só passa se o registro de auditoria nascer na
     // MESMA transação/lote, apontando para o alvo e a ação certos.
     function auditoriaOk(auditId, acoes, targetUid) {
+      // Um existsAfter + um getAfter só (antes eram 5 access calls).
+      let audit = auditId is string
+            && existsAfter(/databases/$(database)/documents/auditoria/$(auditId))
+          ? getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data : {};
       return auditId is string && auditId.size() > 0 && auditId.size() <= 200
-        && existsAfter(/databases/$(database)/documents/auditoria/$(auditId))
-        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.actorUid
-             == request.auth.uid
-        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.acao in acoes
-        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.targetUid
-             == targetUid
-        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.criadoEm
-             == request.time;
+        && audit.get('actorUid', '') == request.auth.uid
+        && audit.get('acao', '') in acoes
+        && audit.get('targetUid', '') == targetUid
+        && audit.get('criadoEm', null) == request.time;
     }
 
     // ---- Anti-spam: contador de atividade por membro ----
@@ -330,10 +338,17 @@ service cloud.firestore {
     // Saldo mudando pelo fluxo do empréstimo: só o campo sazonCoins, na mesma
     // transação em que loans/{uid} registra um movimento agora, e o delta do
     // saldo é exatamente o valor desse movimento.
+    // Guarda barata primeiro: ação administrativa sobre OUTRO membro não
+    // pode pagar existsAfter/getAfter de economia/empréstimo (access
+    // calls/expressões) antes de chegar no ramo de suspender/reativar —
+    // era o que estourava o teto e recusava a suspensão (2026-12-29).
     function isLoanBalanceUpdate(uid) {
+      return request.auth.uid == uid && loanBalanceOk(uid);
+    }
+    function loanBalanceOk(uid) {
       let loan = existsAfter(/databases/$(database)/documents/loans/$(uid))
         ? getAfter(/databases/$(database)/documents/loans/$(uid)).data : {};
-      return ativo() && request.auth.uid == uid
+      return ativo()
         && loan.size() > 0
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sazonCoins'])
         && request.resource.data.get('cargo', 'membro') == resource.data.get('cargo', 'membro')
@@ -415,9 +430,12 @@ service cloud.firestore {
     // em que o contador do dia registra a partida agora, delta exato, e perda
     // em jogo nunca deixa o saldo negativo.
     function isEconomiaBalanceUpdate(uid) {
+      return request.auth.uid == uid && economiaBalanceOk(uid);
+    }
+    function economiaBalanceOk(uid) {
       let eco = existsAfter(/databases/$(database)/documents/users/$(uid)/economia/hoje)
         ? getAfter(/databases/$(database)/documents/users/$(uid)/economia/hoje).data : {};
-      return ativo() && request.auth.uid == uid
+      return ativo()
         && eco.size() > 0
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sazonCoins'])
         && request.resource.data.get('cargo', 'membro') == resource.data.get('cargo', 'membro')
@@ -733,10 +751,11 @@ service cloud.firestore {
           // o do Sazon; gestão não altera cargo), com auditoria na mesma
           // transação. ehSazon depois do affectedKeys: só quem tenta mudar
           // cargo paga a normalização.
-          || (isFundador() && request.auth.uid != uid
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                  ['cargo', 'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
-            && request.resource.data.cargo != resource.data.cargo
+            && isFundador() && request.auth.uid != uid
+            && request.resource.data.get('cargo', 'membro')
+                 != resource.data.get('cargo', 'membro')
             && !ehSazon(resource.data)
             && camposAuditoriaAdmin(request.resource.data, 'alterar-cargo')
             && auditoriaOk(request.resource.data.ultimoAuditId,
@@ -744,9 +763,9 @@ service cloud.firestore {
           // FUNDADOR ajusta saldo (gestão não cria moeda), inclusive o
           // PRÓPRIO (v2.58, pedido do Rafael), sempre com auditoria na
           // mesma transação. Outro fundador não mexe no saldo do Sazon.
-          || (isFundador()
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                  ['sazonCoins', 'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && isFundador()
             && (request.auth.uid == uid || !ehSazon(resource.data))
             && request.resource.data.sazonCoins >= 0
             && camposAuditoriaAdmin(request.resource.data, 'ajustar-saldo')
@@ -755,14 +774,16 @@ service cloud.firestore {
           // Suspender: gestão só membro comum; fundador membro ou gestão.
           // Fundador nunca é suspenso; ninguém suspende a si mesmo; o
           // Sazon não é suspenso nem se o cargo dele estiver errado.
-          || (isGestao() && request.auth.uid != uid
-            && resource.data.cargo != 'fundador'
-            && (isFundador() || resource.data.cargo == 'membro')
-            && resource.data.get('suspenso', false) != true
-            && request.resource.data.suspenso == true
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                  ['suspenso', 'suspensoMotivo', 'suspensoEm', 'suspensoPor',
                   'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && request.auth.uid != uid
+            && request.resource.data.suspenso == true
+            && resource.data.get('suspenso', false) != true
+            && resource.data.get('cargo', 'membro') != 'fundador'
+            && isGestao()
+            && (me().get('cargo', 'membro') == 'fundador'
+                || resource.data.get('cargo', 'membro') == 'membro')
             && !ehSazon(resource.data)
             && request.resource.data.suspensoEm == request.time
             && request.resource.data.suspensoPor == request.auth.uid
@@ -770,15 +791,15 @@ service cloud.firestore {
             && auditoriaOk(request.resource.data.ultimoAuditId,
                            ['suspender', 'denuncia-suspender-autor'], uid))
           // Reativar: só o fundador.
-          || (isFundador() && request.auth.uid != uid
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['suspenso', 'suspensoMotivo', 'suspensoEm', 'suspensoPor',
+                  'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && isFundador() && request.auth.uid != uid
             && resource.data.get('suspenso', false) == true
             && request.resource.data.suspenso == false
             && request.resource.data.suspensoMotivo == ''
             && request.resource.data.suspensoEm == null
             && request.resource.data.suspensoPor == null
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
-                 ['suspenso', 'suspensoMotivo', 'suspensoEm', 'suspensoPor',
-                  'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
             && camposAuditoriaAdmin(request.resource.data, 'reativar')
             && auditoriaOk(request.resource.data.ultimoAuditId,
                            ['reativar'], uid))
