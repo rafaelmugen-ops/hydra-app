@@ -707,7 +707,14 @@ service cloud.firestore {
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                  ['uid', 'hcr', 'email', 'factionId', 'classe', 'bio',
                   'fotoPerfil', 'fotoCapa', 'lojaMoldura', 'lojaTitulo',
-                  'lojaCorNick', 'lojaCapa', 'lojaMascote'])
+                  'lojaCorNick', 'lojaCapa', 'lojaMascote', 'insigniaEquipada'])
+            // Insígnia ao lado do nome (v2.64): só id conhecido ou null.
+            && (request.resource.data.get('insigniaEquipada', null) == null
+                || request.resource.data.insigniaEquipada in
+                     ['beta-tester', 'posts', 'comentarios', 'curtidas-recebidas',
+                      'curtidas-dadas', 'jogos', 'pesca', 'penalti', 'azagaia',
+                      'pomba', 'fake', 'drift', 'quiz', 'moedas', 'tempo',
+                      'eventos', 'amigos', 'colecao'])
             // Reparo de perfil legado: uid/hcr só entram com o valor certo.
             && request.resource.data.get('uid', uid) == uid
             && request.resource.data.get('hcr', 1000)
