@@ -922,7 +922,7 @@ service cloud.firestore {
       allow read: if ativo();
       allow create: if ativo()
         && request.resource.data.keys().hasOnly(
-             ['postId', 'authorUid', 'authorNick', 'text', 'createdAt'])
+             ['postId', 'authorUid', 'authorNick', 'text', 'likes', 'createdAt'])
         && request.resource.data.keys().hasAll(
              ['postId', 'authorUid', 'authorNick', 'text', 'createdAt'])
         && request.resource.data.authorUid == request.auth.uid
@@ -930,9 +930,16 @@ service cloud.firestore {
         && textoValido(request.resource.data.postId, 1, 128)
         && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
         && textoValido(request.resource.data.text, 1, 1000)
+        // Curtidas (v2.62): nasce vazio; cliente antigo sem o campo ok.
+        && (!('likes' in request.resource.data)
+            || (request.resource.data.likes is list
+                && request.resource.data.likes.size() == 0))
         && request.resource.data.createdAt == request.time
         && limiteOk('comentario', commentId);
-      allow update: if false;
+      // Curtir comentário: só o próprio uid entra/sai, igual ao post.
+      allow update: if ativo()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+        && apenasMeuUidMudou(resource.data.get('likes', []), request.resource.data.likes);
       allow delete: if ativo()
         && (resource.data.authorUid == request.auth.uid
             || (isGestao()
