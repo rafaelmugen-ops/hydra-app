@@ -1,0 +1,1169 @@
+rules_version = '2';
+
+// Rede social da Hydra — segurança v2.10, perfil legado v2.12, teto de
+// 1000 expressões corrigido na v2.13 (loja/empréstimo voltaram a funcionar).
+// Cole no Console Firebase > Firestore Database > Regras, ou publique com a Firebase CLI.
+//
+// Princípios desta revisão:
+// - Só entra quem verificou o e-mail (request.auth.token.email_verified).
+//   Conta com e-mail falso/inexistente não lê nem escreve nada do app.
+// - Conta suspensa só lê o próprio perfil (para ver a tela de suspensão).
+// - Cargo e SazonCoins: SÓ o fundador altera, nunca o próprio, sempre com
+//   registro de auditoria na mesma transação. Gestão não promove ninguém,
+//   não cria moeda e não mexe no fundador.
+// - Gestão modera conteúdo (excluir post/comentário/evento, resolver
+//   denúncia, suspender membro comum) sempre com auditoria.
+// - Anti-spam no servidor: post/comentário/chat/denúncia/evento só nascem
+//   junto da atualização do contador users/{uid}/limites/atividade, com
+//   cooldown e teto por hora validados aqui.
+// - Tokens de notificação e preferência ficam em subcoleções privadas:
+//   ninguém lê token alheio pelo cliente.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function verified() {
+      return request.auth != null
+        && request.auth.token.email_verified == true;
+    }
+    function profileExists() {
+      return verified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    // Membro ativo: e-mail verificado, perfil existente e não suspenso.
+    function ativo() {
+      return profileExists() && me().get('suspenso', false) != true;
+    }
+    // Ativo no update do PRÓPRIO perfil: resource.data já é o perfil,
+    // dispensa exists()+get() (cada ativo() custava 2 access calls e
+    // dezenas de expressões; repetido em cada ramo estourava os tetos).
+    function ativoProprio(uid) {
+      return verified() && request.auth.uid == uid
+        && resource.data.get('suspenso', false) != true;
+    }
+    function isFundador() {
+      return ativo() && me().cargo == 'fundador';
+    }
+    function isGestao() {
+      return ativo() && me().cargo in ['gestao', 'fundador'];
+    }
+    // IDs anteriores à v1.8 equivalentes às facções oficiais atuais.
+    function canonicalFaction(id) {
+      return id == 'regicide' ? 'regicide-dragons'
+        : id == 'swift' ? 'swift-warriors'
+        : id;
+    }
+    function isOfficialFaction(id) {
+      return id in [
+        'sazonetes',
+        'regicide-dragons',
+        'elite-hunters',
+        'swift-warriors',
+        'the-last-warriors',
+        'eclipse-brotherhood'
+      ];
+    }
+    function textoValido(valor, min, max) {
+      return valor is string && valor.size() >= min && valor.size() <= max;
+    }
+    function fotoValida(valor, max) {
+      return valor == ''
+        || (valor is string && valor.size() <= max
+            && valor.matches('data:image/(jpeg|png|webp);base64,.*'));
+    }
+    // Número inteiro guardado como int ou float integral (perfil antigo
+    // editado à mão no console pode ter saldo/hcr como float).
+    function inteiroValido(valor, min, max) {
+      return valor is number && valor == int(valor)
+        && valor >= min && valor <= max;
+    }
+
+    // ---- Auditoria: registro imutável das ações administrativas ----
+    function auditoriaFieldsValid(data) {
+      return data.keys().hasOnly(
+               ['actorUid', 'actorNick', 'acao', 'targetUid', 'targetNick',
+                'detalhes', 'criadoEm'])
+        && data.keys().hasAll(
+               ['actorUid', 'actorNick', 'acao', 'targetUid', 'targetNick',
+                'detalhes', 'criadoEm'])
+        && data.actorUid == request.auth.uid
+        && data.actorNick == me().nick
+        && data.acao in ['alterar-cargo', 'ajustar-saldo', 'suspender',
+                         'reativar', 'excluir-post', 'excluir-comentario',
+                         'excluir-evento', 'excluir-chat',
+                         'denuncia-excluir-conteudo',
+                         'denuncia-suspender-autor', 'denuncia-ignorar']
+        && textoValido(data.targetUid, 0, 128)
+        && textoValido(data.targetNick, 0, 40)
+        && textoValido(data.detalhes, 1, 500)
+        && data.criadoEm == request.time;
+    }
+    // A ação administrativa só passa se o registro de auditoria nascer na
+    // MESMA transação/lote, apontando para o alvo e a ação certos.
+    function auditoriaOk(auditId, acoes, targetUid) {
+      return auditId is string && auditId.size() > 0 && auditId.size() <= 200
+        && existsAfter(/databases/$(database)/documents/auditoria/$(auditId))
+        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.actorUid
+             == request.auth.uid
+        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.acao in acoes
+        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.targetUid
+             == targetUid
+        && getAfter(/databases/$(database)/documents/auditoria/$(auditId)).data.criadoEm
+             == request.time;
+    }
+
+    // ---- Anti-spam: contador de atividade por membro ----
+    function cooldownAcao(acao) {
+      return acao == 'post' ? duration.value(60, 's')
+        : acao == 'comentario' ? duration.value(10, 's')
+        : acao == 'chat' ? duration.value(3, 's')
+        : duration.value(60, 's'); // denuncia, evento
+    }
+    function tetoHoraAcao(acao) {
+      return acao == 'post' ? 10
+        : acao == 'comentario' ? 60
+        : acao == 'chat' ? 120
+        : 10; // denuncia, evento
+    }
+    function ultimoAcao(data, acao) {
+      return acao == 'post' ? data.ultimoPostEm
+        : acao == 'comentario' ? data.ultimoComentarioEm
+        : acao == 'chat' ? data.ultimoChatEm
+        : acao == 'denuncia' ? data.ultimaDenunciaEm
+        : data.ultimoEventoEm;
+    }
+    function janelaAcao(data, acao) {
+      return acao == 'post' ? data.postJanelaInicio
+        : acao == 'comentario' ? data.comentarioJanelaInicio
+        : acao == 'chat' ? data.chatJanelaInicio
+        : acao == 'denuncia' ? data.denunciaJanelaInicio
+        : data.eventoJanelaInicio;
+    }
+    function contagemAcao(data, acao) {
+      return acao == 'post' ? data.postsNaJanela
+        : acao == 'comentario' ? data.comentariosNaJanela
+        : acao == 'chat' ? data.chatNaJanela
+        : acao == 'denuncia' ? data.denunciasNaJanela
+        : data.eventosNaJanela;
+    }
+    function limitesFieldsValid(data, uid) {
+      return data.keys().hasOnly(
+               ['uid', 'ultimaAcao', 'ultimoConteudoId', 'atualizadoEm',
+                'ultimoPostEm', 'postJanelaInicio', 'postsNaJanela',
+                'ultimoComentarioEm', 'comentarioJanelaInicio', 'comentariosNaJanela',
+                'ultimoChatEm', 'chatJanelaInicio', 'chatNaJanela',
+                'ultimaDenunciaEm', 'denunciaJanelaInicio', 'denunciasNaJanela',
+                'ultimoEventoEm', 'eventoJanelaInicio', 'eventosNaJanela'])
+        && data.keys().hasAll(
+               ['uid', 'ultimaAcao', 'ultimoConteudoId', 'atualizadoEm',
+                'ultimoPostEm', 'postJanelaInicio', 'postsNaJanela',
+                'ultimoComentarioEm', 'comentarioJanelaInicio', 'comentariosNaJanela',
+                'ultimoChatEm', 'chatJanelaInicio', 'chatNaJanela',
+                'ultimaDenunciaEm', 'denunciaJanelaInicio', 'denunciasNaJanela',
+                'ultimoEventoEm', 'eventoJanelaInicio', 'eventosNaJanela'])
+        && data.uid == uid
+        && data.ultimaAcao in ['post', 'comentario', 'chat', 'denuncia', 'evento']
+        && textoValido(data.ultimoConteudoId, 1, 128)
+        && data.atualizadoEm == request.time
+        && (data.ultimoPostEm == null || data.ultimoPostEm is timestamp)
+        && (data.postJanelaInicio == null || data.postJanelaInicio is timestamp)
+        && data.postsNaJanela is int && data.postsNaJanela >= 0 && data.postsNaJanela <= 10
+        && (data.ultimoComentarioEm == null || data.ultimoComentarioEm is timestamp)
+        && (data.comentarioJanelaInicio == null || data.comentarioJanelaInicio is timestamp)
+        && data.comentariosNaJanela is int && data.comentariosNaJanela >= 0 && data.comentariosNaJanela <= 60
+        && (data.ultimoChatEm == null || data.ultimoChatEm is timestamp)
+        && (data.chatJanelaInicio == null || data.chatJanelaInicio is timestamp)
+        && data.chatNaJanela is int && data.chatNaJanela >= 0 && data.chatNaJanela <= 120
+        && (data.ultimaDenunciaEm == null || data.ultimaDenunciaEm is timestamp)
+        && (data.denunciaJanelaInicio == null || data.denunciaJanelaInicio is timestamp)
+        && data.denunciasNaJanela is int && data.denunciasNaJanela >= 0 && data.denunciasNaJanela <= 10
+        && (data.ultimoEventoEm == null || data.ultimoEventoEm is timestamp)
+        && (data.eventoJanelaInicio == null || data.eventoJanelaInicio is timestamp)
+        && data.eventosNaJanela is int && data.eventosNaJanela >= 0 && data.eventosNaJanela <= 10;
+    }
+    // Transição válida do contador para a ação registrada: cooldown
+    // respeitado, janela de 1h com teto, outras ações intactas.
+    function limitesTransicaoValida(antes, depois) {
+      let acao = depois.ultimaAcao;
+      return ultimoAcao(depois, acao) == request.time
+        && (ultimoAcao(antes, acao) == null
+            || ultimoAcao(antes, acao) <= request.time - cooldownAcao(acao))
+        && (
+          // Janela nova (primeira ação ou janela anterior vencida)
+          ((janelaAcao(antes, acao) == null
+              || janelaAcao(antes, acao) <= request.time - duration.value(1, 'h'))
+            && janelaAcao(depois, acao) == request.time
+            && contagemAcao(depois, acao) == 1)
+          // Mesma janela: contagem sobe de 1 em 1, dentro do teto
+          || (janelaAcao(antes, acao) != null
+              && janelaAcao(antes, acao) > request.time - duration.value(1, 'h')
+              && janelaAcao(depois, acao) == janelaAcao(antes, acao)
+              && contagemAcao(depois, acao) == contagemAcao(antes, acao) + 1
+              && contagemAcao(depois, acao) <= tetoHoraAcao(acao))
+        )
+        // As outras ações não mudam nesta transação
+        && (acao == 'post'
+              || (depois.ultimoPostEm == antes.ultimoPostEm
+                  && depois.postJanelaInicio == antes.postJanelaInicio
+                  && depois.postsNaJanela == antes.postsNaJanela))
+        && (acao == 'comentario'
+              || (depois.ultimoComentarioEm == antes.ultimoComentarioEm
+                  && depois.comentarioJanelaInicio == antes.comentarioJanelaInicio
+                  && depois.comentariosNaJanela == antes.comentariosNaJanela))
+        && (acao == 'chat'
+              || (depois.ultimoChatEm == antes.ultimoChatEm
+                  && depois.chatJanelaInicio == antes.chatJanelaInicio
+                  && depois.chatNaJanela == antes.chatNaJanela))
+        && (acao == 'denuncia'
+              || (depois.ultimaDenunciaEm == antes.ultimaDenunciaEm
+                  && depois.denunciaJanelaInicio == antes.denunciaJanelaInicio
+                  && depois.denunciasNaJanela == antes.denunciasNaJanela))
+        && (acao == 'evento'
+              || (depois.ultimoEventoEm == antes.ultimoEventoEm
+                  && depois.eventoJanelaInicio == antes.eventoJanelaInicio
+                  && depois.eventosNaJanela == antes.eventosNaJanela));
+    }
+    // O conteúdo só nasce se o contador foi atualizado NESTA transação para
+    // esta ação e apontando para o ID deste documento.
+    function limiteOk(acao, conteudoId) {
+      return existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade)
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.ultimaAcao == acao
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.atualizadoEm == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.ultimoConteudoId == conteudoId;
+    }
+    // Curtir/confirmar presença: só o próprio uid entra ou sai da lista.
+    function apenasMeuUidMudou(antes, depois) {
+      return depois is list && depois.size() <= 10000
+        && (
+          (!(request.auth.uid in antes) && (request.auth.uid in depois)
+            && depois.removeAll(antes).size() == 1
+            && depois.removeAll(antes)[0] == request.auth.uid
+            && antes.removeAll(depois).size() == 0)
+          || ((request.auth.uid in antes) && !(request.auth.uid in depois)
+            && antes.removeAll(depois).size() == 1
+            && antes.removeAll(depois)[0] == request.auth.uid
+            && depois.removeAll(antes).size() == 0)
+        );
+    }
+
+    // Empréstimo de SazonCoins com o Judeuzada (v2.7): um documento por membro
+    // em loans/{uid}. Juros de 30%, prazo de 7 dias, limite inicial de 100 SC
+    // subindo 50 SC por empréstimo quitado, teto de 1.000 SC. O saldo do
+    // perfil só muda na mesma transação de uma transição válida do
+    // empréstimo, e exatamente pelo valor dela (ultimoValor).
+    function limiteEmprestimo(pagos) {
+      return 100 + pagos * 50 > 1000 ? 1000 : 100 + pagos * 50;
+    }
+    function loanFieldsValid(data, uid) {
+      return data.keys().hasOnly(
+               ['uid', 'status', 'principal', 'devido', 'criadoEm', 'venceEm',
+                'limite', 'emprestimosPagos', 'historico', 'atualizadoEm',
+                'ultimoMovimento', 'ultimoValor'])
+        && data.keys().hasAll(
+               ['uid', 'status', 'principal', 'devido', 'criadoEm', 'venceEm',
+                'limite', 'emprestimosPagos', 'historico', 'atualizadoEm',
+                'ultimoMovimento', 'ultimoValor'])
+        && data.uid == uid
+        && data.status in ['nenhum', 'ativo', 'quitado', 'cobrado']
+        && data.principal is int && data.principal >= 0 && data.principal <= 1000
+        && data.devido is int && data.devido >= 0 && data.devido <= 1300
+        && data.criadoEm is timestamp && data.venceEm is timestamp
+        && data.atualizadoEm is timestamp
+        && data.emprestimosPagos is int && data.emprestimosPagos >= 0
+        && data.limite is int && data.limite == limiteEmprestimo(data.emprestimosPagos)
+        && data.historico is list && data.historico.size() <= 20
+        && data.ultimoMovimento in ['criacao-conta', 'emprestimo', 'pagamento', 'quitacao', 'cobranca']
+        && data.ultimoValor is int;
+    }
+    // Saldo mudando pelo fluxo do empréstimo: só o campo sazonCoins, na mesma
+    // transação em que loans/{uid} registra um movimento agora, e o delta do
+    // saldo é exatamente o valor desse movimento.
+    function isLoanBalanceUpdate(uid) {
+      let loan = existsAfter(/databases/$(database)/documents/loans/$(uid))
+        ? getAfter(/databases/$(database)/documents/loans/$(uid)).data : {};
+      return ativo() && request.auth.uid == uid
+        && loan.size() > 0
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sazonCoins'])
+        && request.resource.data.get('cargo', 'membro') == resource.data.get('cargo', 'membro')
+        && request.resource.data.get('hcr', 1000) == resource.data.get('hcr', 1000)
+        && loan.get('atualizadoEm', null) == request.time
+        && loan.get('ultimoMovimento', '') in ['emprestimo', 'pagamento', 'quitacao', 'cobranca']
+        // Pagamento voluntário sai do saldo: não pode deixar o saldo negativo
+        // (só a cobrança de vencido pode).
+        && (loan.get('ultimoMovimento', '') in ['emprestimo', 'cobranca']
+            || request.resource.data.sazonCoins >= 0)
+        && request.resource.data.sazonCoins - resource.data.sazonCoins == loan.get('ultimoValor', 0);
+    }
+
+    // Economia dos jogos (v2.7, rebalanceada na v2.12): teto de ganho de
+    // 100 SC/dia, valores por partida entre -8 e +30 SC, recompensa
+    // reduzida por repetição do mesmo
+    // jogo no dia. O contador fica em users/{uid}/economia/hoje, com o dia
+    // (AAAA-MM-DD local) guardado no documento e só avançando.
+    function pad2(n) {
+      return n < 10 ? '0' + string(n) : string(n);
+    }
+    function hojeUtc() {
+      return string(request.time.year()) + '-' + pad2(request.time.month())
+        + '-' + pad2(request.time.day());
+    }
+    function dataUtcDe(ts) {
+      return string(ts.year()) + '-' + pad2(ts.month()) + '-' + pad2(ts.day());
+    }
+    function economiaFieldsValid(data, uid) {
+      // Enxuta (teto de 1000 expressões): soma das partidas por jogo e
+      // limites de ganhos/delta são as travas que importam.
+      return data.keys().hasOnly(
+               ['uid', 'dia', 'ganhos', 'perdas', 'partidas', 'partidasMemoria',
+                'partidasReflexo', 'partidasQuiz', 'partidasPesca', 'partidasDuelo',
+                'partidasPomba', 'partidasAzagaia', 'partidasPenalti',
+                'partidasFake', 'partidasDrift', 'partidasSaavedra',
+                'ultimoJogo', 'ultimoDelta', 'atualizadoEm'])
+        && data.get('uid', '') == uid
+        && data.get('dia', '') is string && data.get('dia', '').size() == 10
+        && data.get('dia', '') <= hojeUtc()
+        && data.get('ganhos', -1) is int
+        && data.get('ganhos', -1) >= 0 && data.get('ganhos', -1) <= 150
+        && data.get('perdas', -1) is int && data.get('perdas', -1) >= 0
+        && data.get('partidas', -1) is int && data.get('partidas', -1) >= 0
+        && data.get('partidas', -1) == data.get('partidasMemoria', 0)
+             + data.get('partidasReflexo', 0) + data.get('partidasQuiz', 0)
+             + data.get('partidasPesca', 0) + data.get('partidasDuelo', 0)
+             + data.get('partidasPomba', 0) + data.get('partidasAzagaia', 0)
+             + data.get('partidasPenalti', 0) + data.get('partidasFake', 0)
+             + data.get('partidasDrift', 0) + data.get('partidasSaavedra', 0)
+        && data.get('ultimoJogo', '') in ['memoria', 'reflexo', 'quiz', 'pesca',
+             'duelo', 'pomba', 'azagaia', 'penalti', 'fake', 'drift', 'saavedra']
+        && data.get('ultimoDelta', 99) is int
+        && data.get('ultimoDelta', 99) >= -8 && data.get('ultimoDelta', 99) <= 30
+        && data.get('atualizadoEm', null) is timestamp;
+    }
+    // Teto do ganho aplicado conforme repetições do mesmo jogo no dia:
+    // 3 primeiras partidas até +30, 4ª–6ª até +15, da 7ª em diante até +3.
+    function ganhoPermitido(partidasAntesDoJogo) {
+      return partidasAntesDoJogo >= 6 ? 3
+        : partidasAntesDoJogo >= 3 ? 15
+        : 30;
+    }
+    function partidasDoJogo(data, jogo) {
+      return jogo == 'memoria' ? data.partidasMemoria
+        : jogo == 'reflexo' ? data.partidasReflexo
+        : jogo == 'quiz' ? data.partidasQuiz
+        : jogo == 'pesca' ? data.partidasPesca
+        : jogo == 'duelo' ? data.partidasDuelo
+        : jogo == 'pomba' ? data.partidasPomba
+        : jogo == 'azagaia' ? data.get('partidasAzagaia', 0)
+        : jogo == 'penalti' ? data.get('partidasPenalti', 0)
+        : jogo == 'fake' ? data.get('partidasFake', 0)
+        : jogo == 'drift' ? data.get('partidasDrift', 0)
+        : jogo == 'saavedra' ? data.get('partidasSaavedra', 0)
+        : 0;
+    }
+    // Saldo mudando pelo fluxo da economia: só sazonCoins, na mesma transação
+    // em que o contador do dia registra a partida agora, delta exato, e perda
+    // em jogo nunca deixa o saldo negativo.
+    function isEconomiaBalanceUpdate(uid) {
+      let eco = existsAfter(/databases/$(database)/documents/users/$(uid)/economia/hoje)
+        ? getAfter(/databases/$(database)/documents/users/$(uid)/economia/hoje).data : {};
+      return ativo() && request.auth.uid == uid
+        && eco.size() > 0
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sazonCoins'])
+        && request.resource.data.get('cargo', 'membro') == resource.data.get('cargo', 'membro')
+        && request.resource.data.get('hcr', 1000) == resource.data.get('hcr', 1000)
+        && eco.get('atualizadoEm', null) == request.time
+        && eco.get('ultimoDelta', 0) != 0
+        && (eco.get('ultimoDelta', 0) > 0 || request.resource.data.sazonCoins >= 0)
+        && request.resource.data.sazonCoins - resource.data.sazonCoins == eco.get('ultimoDelta', 0);
+    }
+
+
+    // Loja da Hydra (v2.9): itens cosméticos de perfil. Inventário em
+    // users/{uid}.lojaItens e slots equipados lojaMoldura/lojaTitulo/
+    // lojaCorNick/lojaCapa. Catálogo e preços validados aqui no servidor:
+    // compra debita exatamente o preço do item novo, sem duplicar item e
+    // sem saldo negativo; equipar só aceita item comprado da categoria.
+    // Preço por categoria (correção 2026-12-29): a cadeia única com 85
+    // comparações estourava o teto de 1000 expressões nos itens do fim
+    // (cores v2.51 e títulos v2.54, posições 51-85) e o servidor recusava
+    // a compra com permission-denied. Por categoria, o pior caso cai
+    // para 34 comparações (títulos).
+    function precoMoldura(id) {
+      return id == 'moldura-escamas' ? 80
+        : id == 'moldura-swift-prata' ? 150
+        : id == 'moldura-eclipse' ? 250
+        : id == 'moldura-elite-hunters' ? 350
+        : id == 'moldura-fogo-regicide' ? 500
+        : id == 'moldura-lendaria-hydra' ? 1500
+        : id == 'moldura-ferro' ? 60
+        : id == 'moldura-safira' ? 180
+        : id == 'moldura-ametista' ? 450
+        : id == 'moldura-sazonetes-peste' ? 600
+        : id == 'moldura-last-warriors' ? 500
+        : id == 'moldura-efeito-chamas' ? 650
+        : id == 'moldura-efeito-gelo' ? 700
+        : -1;
+    }
+    function precoTitulo(id) {
+      return id == 'titulo-mao-de-vaca' ? 50
+        : id == 'titulo-cacador-de-fakes' ? 80
+        : id == 'titulo-rei-do-drift' ? 120
+        : id == 'titulo-romantico-oficial' ? 150
+        : id == 'titulo-cliente-vip-judeuzada' ? 200
+        : id == 'titulo-lenda-do-manso' ? 300
+        : id == 'titulo-azagaia-de-ouro' ? 500
+        : id == 'titulo-fez-o-minimo' ? 150
+        : id == 'titulo-guardiao-pergaminhos' ? 350
+        : id == 'titulo-herdeiro' ? 1200
+        : id == 'titulo-sobrevivente-hospicio' ? 60
+        : id == 'titulo-pomba-maromba' ? 80
+        : id == 'titulo-hidratado-oficial' ? 80
+        : id == 'titulo-mao-do-judeuzada' ? 100
+        : id == 'titulo-espada-da-jaula' ? 120
+        : id == 'titulo-impulso-swift' ? 140
+        : id == 'titulo-rei-do-penalti' ? 180
+        : id == 'titulo-terror-do-ogrelamb' ? 220
+        : id == 'titulo-olhos-imortais' ? 250
+        : id == 'titulo-sombra-dos-sazonetes' ? 280
+        : id == 'titulo-cacador-de-estrelas' ? 300
+        : id == 'titulo-voz-da-cruzada' ? 350
+        : id == 'titulo-pescador-de-lenda' ? 450
+        : id == 'titulo-guardiao-da-balada' ? 500
+        : id == 'titulo-mestre-do-riposte' ? 550
+        : id == 'titulo-olho-do-eclipse' ? 600
+        : id == 'titulo-senhor-das-sazoncoins' ? 700
+        : id == 'titulo-dragao-de-trayan' ? 800
+        : id == 'titulo-beta-supremo' ? 1200
+        : id == 'titulo-ultimo-cavaleiro' ? 1500
+        : id == 'titulo-cinco-cabecas' ? 1800
+        : id == 'titulo-imperador-do-drift' ? 2000
+        : id == 'titulo-deus-do-manso' ? 2200
+        : id == 'titulo-lenda-viva' ? 2500
+        : -1;
+    }
+    function precoCor(id) {
+      return id == 'cor-dourado' ? 100
+        : id == 'cor-vermelho-fogo' ? 180
+        : id == 'cor-roxo-eclipse' ? 250
+        : id == 'cor-prateado' ? 350
+        : id == 'cor-arco-iris' ? 600
+        : id == 'cor-verde-ogro' ? 220
+        : id == 'cor-azul-pedrow' ? 300
+        : id == 'cor-rosa-saavedra' ? 300
+        : id == 'cor-bronze-antigo' ? 80
+        : id == 'cor-verde-veneno' ? 120
+        : id == 'cor-azul-gelo' ? 300
+        : id == 'cor-neon-tokyo' ? 350
+        : id == 'cor-escamas-hydra' ? 450
+        : id == 'cor-raio-tempestade' ? 550
+        : id == 'cor-sombra-peste' ? 600
+        : id == 'cor-sangue-regicide' ? 700
+        : id == 'cor-fogo-vulcanico' ? 1500
+        : id == 'cor-cinco-cabecas' ? 1800
+        : id == 'cor-celestial-alado' ? 2000
+        : -1;
+    }
+    function precoCapa(id) {
+      return id == 'capa-lago-do-manso' ? 120
+        : id == 'capa-sazonetes' ? 180
+        : id == 'capa-regicide-dragons' ? 180
+        : id == 'capa-elite-hunters' ? 180
+        : id == 'capa-swift-warriors' ? 180
+        : id == 'capa-eclipse-brotherhood' ? 220
+        : id == 'capa-the-last-warriors' ? 220
+        : id == 'capa-castelo' ? 400
+        : id == 'capa-batalha' ? 600
+        : id == 'capa-ogrelamb' ? 250
+        : id == 'capa-quiz-hydratante' ? 250
+        : -1;
+    }
+    function precoMascote(id) {
+      return id == 'mascote-hidrinha' ? 300
+        : id == 'mascote-corvo' ? 400
+        : id == 'mascote-dragaozinho' ? 500
+        : id == 'mascote-lobo' ? 500
+        : id == 'mascote-emblema-hydra' ? 450
+        : id == 'mascote-emblema-regicide' ? 550
+        : id == 'mascote-emblema-swift' ? 350
+        : id == 'mascote-emblema-eclipse' ? 350
+        : -1;
+    }
+    function precoLoja(id) {
+      return id.matches('titulo-.*') ? precoTitulo(id)
+        : id.matches('cor-.*') ? precoCor(id)
+        : id.matches('moldura-.*') ? precoMoldura(id)
+        : id.matches('capa-.*') ? precoCapa(id)
+        : id.matches('mascote-.*') ? precoMascote(id)
+        : -1;
+    }
+    // Slot equipado: vazio ou item que está no inventário. Sem regex de
+    // prefixo (correção 2026-12-29, teto de expressões): a categoria do
+    // item é conferida no cliente ao exibir; aqui basta ser item comprado.
+    function equipadoLojaValido(data, campo) {
+      return data.get(campo, null) == null
+        || data.get(campo, '') in data.get('lojaItens', []);
+    }
+    // Compra na loja: só saldo + inventário mudam; entra exatamente um item
+    // novo do catálogo e o débito é exatamente o preço dele.
+    function isLojaPurchaseUpdate(uid) {
+      let antigos = resource.data.get('lojaItens', []);
+      let novos = request.resource.data.get('lojaItens', []).removeAll(antigos);
+      let preco = novos.size() == 1 ? precoLoja(novos[0]) : -1;
+      return ativoProprio(uid)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['sazonCoins', 'lojaItens'])
+        && request.resource.data.get('lojaItens', []).size() == antigos.size() + 1
+        && preco > 0
+        && request.resource.data.sazonCoins >= 0
+        && resource.data.sazonCoins - request.resource.data.sazonCoins == preco
+        && request.resource.data.get('lojaItens', []).hasAll(antigos)
+        && request.resource.data.get('lojaItens', []).size() <= 95;
+    }
+
+    // ---- Perfil: campos conhecidos e validados ----
+    // Perfil legado (anterior à v2.10, restaurado à mão no console) pode
+    // não ter uid/hcr, ter saldo como float, foto png ou campo extra antigo:
+    // validar o que existe, com padrão para o que falta, sem travar compra,
+    // equipar e edição do próprio perfil. Cadastro novo continua estrito
+    // (hasOnly/hasAll na criação) e cada fluxo limita os campos que mudam.
+    function perfilFieldsValid(data) {
+      // Enxuta de propósito: esta função roda em TODO update de perfil e
+      // a avaliação das regras tem teto de 1000 expressões (estourar =
+      // permission-denied em tudo, foi o bug da loja/empréstimo).
+      // Campos de auditoria/suspensão só mudam nos ramos administrativos
+      // (affectedKeys travado) e a loja é validada nos fluxos dela.
+      return textoValido(data.get('nick', ''), 2, 40)
+        && (data.get('factionId', null) == null
+            || textoValido(data.get('factionId', ''), 1, 40))
+        && textoValido(data.get('classe', 'Cavaleiro'), 1, 40)
+        && data.get('cargo', 'membro') in ['membro', 'gestao', 'fundador']
+        && inteiroValido(data.get('hcr', 1000), 0, 100000)
+        && inteiroValido(data.get('sazonCoins', 0), -100000, 100000000)
+        && textoValido(data.get('bio', ''), 0, 1000)
+        && fotoValida(data.get('fotoPerfil', ''), 250000)
+        && fotoValida(data.get('fotoCapa', ''), 700000)
+        && (data.get('suspenso', false) is bool);
+    }
+    function camposAuditoriaAdmin(data, acao) {
+      return data.ultimaAcaoAdmin == acao
+        && data.ultimaAcaoAdminEm == request.time;
+    }
+
+    // Perfis: membro ativo lê todos (membros/ranking/facções); suspenso só
+    // lê o próprio. E-mail NÃO fica no perfil (só no Firebase Auth).
+    match /users/{uid} {
+      allow read: if verified() && (request.auth.uid == uid || ativo());
+      // Cadastro: só depois de verificar o e-mail, sempre como membro
+      // comum com o bônus travado em 50 SazonCoins e sem inventário.
+      allow create: if verified() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(
+             ['uid', 'nick', 'factionId', 'classe', 'cargo', 'hcr',
+              'sazonCoins', 'suspenso', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['uid', 'nick', 'factionId', 'classe', 'cargo', 'hcr',
+              'sazonCoins', 'suspenso', 'createdAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.factionId == null
+        && request.resource.data.cargo == 'membro'
+        && request.resource.data.hcr == 1000
+        && request.resource.data.sazonCoins == 50
+        && request.resource.data.suspenso == false
+        && request.resource.data.createdAt == request.time
+        && perfilFieldsValid(request.resource.data);
+      allow update: if verified()
+        && perfilFieldsValid(request.resource.data)
+        && request.resource.data.get('uid', uid) == resource.data.get('uid', uid)
+        && request.resource.data.get('uid', uid) == uid
+        && request.resource.data.get('createdAt', null)
+             == resource.data.get('createdAt', null)
+        && (
+          // Compra na loja primeiro (correção 2026-12-29): affectedKeys
+          // disjunto dos outros ramos; curto-circuita sem avaliar perfil,
+          // economia (exists/getAfter) e administrativos.
+          isLojaPurchaseUpdate(uid)
+          // Próprio perfil: cosméticos/afiliação, sem tocar cargo, saldo,
+          // inventário ou suspensão. E-mail legado só pode ser apagado.
+          || (ativoProprio(uid)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['uid', 'hcr', 'nick', 'email', 'factionId', 'classe', 'bio',
+                  'fotoPerfil', 'fotoCapa', 'lojaMoldura', 'lojaTitulo',
+                  'lojaCorNick', 'lojaCapa', 'lojaMascote'])
+            // Reparo de perfil legado: uid/hcr só entram com o valor certo.
+            && request.resource.data.get('uid', uid) == uid
+            && request.resource.data.get('hcr', 1000)
+                 == resource.data.get('hcr', 1000)
+            && (request.resource.data.get('email', '') == resource.data.get('email', '')
+                || request.resource.data.get('email', '') == '')
+            && (request.resource.data.factionId == resource.data.factionId
+                || request.resource.data.factionId == null
+                || isOfficialFaction(request.resource.data.factionId))
+            && request.resource.data.get('lojaItens', [])
+                 == resource.data.get('lojaItens', [])
+            && equipadoLojaValido(request.resource.data, 'lojaMoldura')
+            && equipadoLojaValido(request.resource.data, 'lojaTitulo')
+            && equipadoLojaValido(request.resource.data, 'lojaCorNick')
+            && equipadoLojaValido(request.resource.data, 'lojaCapa')
+            && equipadoLojaValido(request.resource.data, 'lojaMascote'))
+          // Fluxos validados do próprio membro: loja, empréstimo, economia.
+          // Vêm antes dos ramos administrativos para o || curto-circuitar
+          // sem avaliar fundador/gestão/auditoria (teto de 1000 expressões).
+          || isEconomiaBalanceUpdate(uid)
+          || isLoanBalanceUpdate(uid)
+          // FUNDADOR altera cargo de outra pessoa (nunca o próprio),
+          // com auditoria na mesma transação.
+          || (isFundador() && request.auth.uid != uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['cargo', 'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && request.resource.data.cargo != resource.data.cargo
+            && camposAuditoriaAdmin(request.resource.data, 'alterar-cargo')
+            && auditoriaOk(request.resource.data.ultimoAuditId,
+                           ['alterar-cargo'], uid))
+          // FUNDADOR ajusta saldo de outra pessoa (nunca o próprio, gestão
+          // não cria moeda), com auditoria na mesma transação.
+          || (isFundador() && request.auth.uid != uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['sazonCoins', 'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && request.resource.data.sazonCoins >= 0
+            && camposAuditoriaAdmin(request.resource.data, 'ajustar-saldo')
+            && auditoriaOk(request.resource.data.ultimoAuditId,
+                           ['ajustar-saldo'], uid))
+          // Suspender: gestão só membro comum; fundador membro ou gestão.
+          // Fundador nunca é suspenso; ninguém suspende a si mesmo.
+          || (isGestao() && request.auth.uid != uid
+            && resource.data.cargo != 'fundador'
+            && (isFundador() || resource.data.cargo == 'membro')
+            && resource.data.get('suspenso', false) != true
+            && request.resource.data.suspenso == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['suspenso', 'suspensoMotivo', 'suspensoEm', 'suspensoPor',
+                  'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && request.resource.data.suspensoEm == request.time
+            && request.resource.data.suspensoPor == request.auth.uid
+            && camposAuditoriaAdmin(request.resource.data, 'suspender')
+            && auditoriaOk(request.resource.data.ultimoAuditId,
+                           ['suspender', 'denuncia-suspender-autor'], uid))
+          // Reativar: só o fundador.
+          || (isFundador() && request.auth.uid != uid
+            && resource.data.get('suspenso', false) == true
+            && request.resource.data.suspenso == false
+            && request.resource.data.suspensoMotivo == ''
+            && request.resource.data.suspensoEm == null
+            && request.resource.data.suspensoPor == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['suspenso', 'suspensoMotivo', 'suspensoEm', 'suspensoPor',
+                  'ultimoAuditId', 'ultimaAcaoAdmin', 'ultimaAcaoAdminEm'])
+            && camposAuditoriaAdmin(request.resource.data, 'reativar')
+            && auditoriaOk(request.resource.data.ultimoAuditId,
+                           ['reativar'], uid))
+        );
+      // Perfil não se apaga pelo cliente (nem gestão, nem fundador).
+      allow delete: if false;
+    }
+
+    // Contador anti-spam: só o dono, com transição validada.
+    // Contador cumulativo de partidas p/ insígnias (v2.49): só o dono
+    // soma, de 1 em 1 no total e num jogo; leitura p/ membros ativos
+    // (a seção de insígnias aparece no perfil de cada um).
+    match /users/{uid}/conquistas/{docId} {
+      allow read: if verified() && ativo();
+      allow create: if ativo() && request.auth.uid == uid && docId == 'jogos'
+        && request.resource.data.uid == uid
+        && request.resource.data.partidasTotal == 1
+        && request.resource.data.atualizadoEm == request.time;
+      allow update: if ativo() && request.auth.uid == uid && docId == 'jogos'
+        && request.resource.data.uid == uid
+        && request.resource.data.partidasTotal == resource.data.partidasTotal + 1
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if false;
+    }
+
+    match /users/{uid}/limites/{docId} {
+      allow read: if verified() && request.auth.uid == uid;
+      allow create: if ativo() && request.auth.uid == uid && docId == 'atividade'
+        && limitesFieldsValid(request.resource.data, uid)
+        && limitesTransicaoValida(
+             {'ultimoPostEm': null, 'postJanelaInicio': null, 'postsNaJanela': 0,
+              'ultimoComentarioEm': null, 'comentarioJanelaInicio': null, 'comentariosNaJanela': 0,
+              'ultimoChatEm': null, 'chatJanelaInicio': null, 'chatNaJanela': 0,
+              'ultimaDenunciaEm': null, 'denunciaJanelaInicio': null, 'denunciasNaJanela': 0,
+              'ultimoEventoEm': null, 'eventoJanelaInicio': null, 'eventosNaJanela': 0},
+             request.resource.data);
+      allow update: if ativo() && request.auth.uid == uid && docId == 'atividade'
+        && limitesFieldsValid(request.resource.data, uid)
+        && limitesTransicaoValida(resource.data, request.resource.data);
+      allow delete: if false;
+    }
+
+    // Preferência de notificações: privada, só o dono.
+    match /users/{uid}/privado/{docId} {
+      allow read: if verified() && request.auth.uid == uid;
+      allow create, update: if verified() && request.auth.uid == uid
+        && docId == 'notificacoes'
+        && request.resource.data.keys().hasOnly(['uid', 'ativo', 'atualizadoEm'])
+        && request.resource.data.keys().hasAll(['uid', 'ativo', 'atualizadoEm'])
+        && request.resource.data.uid == uid
+        && request.resource.data.ativo is bool
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if verified() && request.auth.uid == uid;
+    }
+
+    // Tokens FCM por aparelho: privados, só o dono lê/grava o seu.
+    // Ninguém lê token alheio pelo cliente (só as Cloud Functions).
+    match /users/{uid}/dispositivos/{aparelhoId} {
+      allow read: if verified() && request.auth.uid == uid;
+      allow create, update: if verified() && request.auth.uid == uid
+        && textoValido(aparelhoId, 1, 128)
+        && request.resource.data.keys().hasOnly(
+             ['uid', 'token', 'plataforma', 'ativo', 'atualizadoEm'])
+        && request.resource.data.keys().hasAll(
+             ['uid', 'token', 'plataforma', 'ativo', 'atualizadoEm'])
+        && request.resource.data.uid == uid
+        && textoValido(request.resource.data.token, 20, 500)
+        && request.resource.data.plataforma in ['android', 'ios', 'web']
+        && request.resource.data.ativo is bool
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if verified() && request.auth.uid == uid;
+    }
+
+    // Posts: feed único; texto e/ou UMA foto (verificada contra nudez no
+    // aparelho; denúncia + moderação são a trava final no servidor).
+    match /posts/{postId} {
+      allow read: if ativo();
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['authorUid', 'authorNick', 'espaco', 'text', 'foto', 'likes', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['authorUid', 'authorNick', 'espaco', 'text', 'likes', 'createdAt'])
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorNick == me().nick
+        && request.resource.data.espaco == 'feed'
+        && textoValido(request.resource.data.text, 0, 5000)
+        && (!('foto' in request.resource.data)
+            || fotoValida(request.resource.data.foto, 500000)
+               && request.resource.data.foto != '')
+        && (request.resource.data.text.size() > 0 || 'foto' in request.resource.data)
+        && request.resource.data.likes is list
+        && request.resource.data.likes.size() == 0
+        && request.resource.data.createdAt == request.time
+        && limiteOk('post', postId);
+      // Curtir: só o próprio uid entra/sai. Nada mais é editável.
+      allow update: if ativo()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+        && apenasMeuUidMudou(resource.data.likes, request.resource.data.likes);
+      // Excluir: autor, ou gestão/fundador com auditoria no mesmo lote.
+      allow delete: if ativo()
+        && (resource.data.authorUid == request.auth.uid
+            || (isGestao()
+                && auditoriaOk('del-post-' + postId + '-' + request.auth.uid,
+                               ['excluir-post', 'denuncia-excluir-conteudo',
+                                'denuncia-suspender-autor'],
+                               resource.data.authorUid)));
+    }
+
+    match /comments/{commentId} {
+      allow read: if ativo();
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['postId', 'authorUid', 'authorNick', 'text', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['postId', 'authorUid', 'authorNick', 'text', 'createdAt'])
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorNick == me().nick
+        && textoValido(request.resource.data.postId, 1, 128)
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
+        && textoValido(request.resource.data.text, 1, 1000)
+        && request.resource.data.createdAt == request.time
+        && limiteOk('comentario', commentId);
+      allow update: if false;
+      allow delete: if ativo()
+        && (resource.data.authorUid == request.auth.uid
+            || (isGestao()
+                && auditoriaOk('del-comentario-' + commentId + '-' + request.auth.uid,
+                               ['excluir-comentario', 'denuncia-excluir-conteudo',
+                                'denuncia-suspender-autor'],
+                               resource.data.authorUid))
+            // Limpeza junto da exclusão do post (autor do post ou gestão),
+            // no mesmo lote em que o post some.
+            || (exists(/databases/$(database)/documents/posts/$(resource.data.postId))
+                && !existsAfter(/databases/$(database)/documents/posts/$(resource.data.postId))
+                && (isGestao()
+                    || get(/databases/$(database)/documents/posts/$(resource.data.postId)).data.authorUid
+                         == request.auth.uid)));
+    }
+
+    // Chat de facção: só lê e escreve quem é afiliado àquela facção.
+    match /factionMessages/{messageId} {
+      allow read: if ativo()
+        && canonicalFaction(me().factionId) == canonicalFaction(resource.data.factionId)
+        && isOfficialFaction(canonicalFaction(resource.data.factionId));
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['factionId', 'authorUid', 'authorNick', 'text', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['factionId', 'authorUid', 'authorNick', 'text', 'createdAt'])
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorNick == me().nick
+        && isOfficialFaction(request.resource.data.factionId)
+        && canonicalFaction(me().factionId) == request.resource.data.factionId
+        && textoValido(request.resource.data.text, 1, 1000)
+        && request.resource.data.createdAt == request.time
+        && limiteOk('chat', messageId);
+      allow update: if false;
+      allow delete: if ativo()
+        && (resource.data.authorUid == request.auth.uid
+            || (isGestao()
+                && auditoriaOk('del-chat-' + messageId + '-' + request.auth.uid,
+                               ['excluir-chat'], resource.data.authorUid)));
+    }
+
+    // Eventos e treinos: só a gestão cria (com anti-spam) e exclui (com
+    // auditoria). Membro comum confirma presença só com o próprio uid.
+    match /events/{eventId} {
+      allow read: if ativo();
+      allow create: if isGestao()
+        && request.resource.data.keys().hasOnly(
+             ['title', 'description', 'startsAt', 'createdByUid',
+              'createdByNick', 'rsvps', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['title', 'description', 'startsAt', 'createdByUid',
+              'createdByNick', 'rsvps', 'createdAt'])
+        && textoValido(request.resource.data.title, 1, 120)
+        && textoValido(request.resource.data.description, 0, 1000)
+        && textoValido(request.resource.data.startsAt, 16, 30)
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdByNick == me().nick
+        && request.resource.data.rsvps is list
+        && request.resource.data.rsvps.size() == 0
+        && request.resource.data.createdAt == request.time
+        && limiteOk('evento', eventId);
+      allow update: if ativo()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rsvps'])
+        && apenasMeuUidMudou(resource.data.rsvps, request.resource.data.rsvps);
+      allow delete: if isGestao()
+        && auditoriaOk('del-evento-' + eventId + '-' + request.auth.uid,
+                       ['excluir-evento'],
+                       resource.data.get('createdByUid', ''));
+    }
+
+    // Denúncias: membro ativo denuncia (com anti-spam); só gestão lê a fila
+    // e resolve, com auditoria e, ao excluir/suspender, o conteúdo some
+    // na mesma transação.
+    match /denuncias/{denunciaId} {
+      allow read: if isGestao();
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['reporterUid', 'reporterNick', 'tipo', 'alvoId', 'postId',
+              'autorUid', 'autorNick', 'motivo', 'status', 'resolvidoPor',
+              'resolvidoEm', 'createdAt'])
+        && request.resource.data.keys().hasAll(
+             ['reporterUid', 'reporterNick', 'tipo', 'alvoId',
+              'autorUid', 'autorNick', 'motivo', 'status', 'resolvidoPor',
+              'resolvidoEm', 'createdAt'])
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.reporterNick == me().nick
+        && request.resource.data.tipo in ['post', 'comentario']
+        && textoValido(request.resource.data.alvoId, 1, 128)
+        && textoValido(request.resource.data.autorUid, 1, 128)
+        && request.resource.data.autorUid != request.auth.uid
+        && textoValido(request.resource.data.autorNick, 1, 40)
+        && textoValido(request.resource.data.motivo, 1, 300)
+        && request.resource.data.status == 'aberta'
+        && request.resource.data.resolvidoPor == null
+        && request.resource.data.resolvidoEm == null
+        && request.resource.data.createdAt == request.time
+        && limiteOk('denuncia', denunciaId);
+      allow update: if isGestao()
+        && resource.data.status == 'aberta'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+             ['status', 'resolvidoPor', 'resolvidoEm', 'ultimoAuditId'])
+        && request.resource.data.status in
+             ['conteudo-excluido', 'ignorada', 'autor-suspenso']
+        && request.resource.data.resolvidoPor == request.auth.uid
+        && request.resource.data.resolvidoEm == request.time
+        && auditoriaOk(
+             request.resource.data.ultimoAuditId,
+             request.resource.data.status == 'conteudo-excluido'
+               ? ['denuncia-excluir-conteudo']
+               : request.resource.data.status == 'autor-suspenso'
+                 ? ['denuncia-suspender-autor']
+                 : ['denuncia-ignorar'],
+             resource.data.autorUid)
+        && (request.resource.data.status == 'ignorada'
+            || (resource.data.tipo == 'post'
+                  && !existsAfter(/databases/$(database)/documents/posts/$(resource.data.alvoId)))
+            || (resource.data.tipo == 'comentario'
+                  && !existsAfter(/databases/$(database)/documents/comments/$(resource.data.alvoId))));
+      allow delete: if false;
+    }
+
+    // Auditoria: gestão/fundador lê; só nasce junto de ação administrativa
+    // (validada nos outros documentos); nunca é editada nem apagada.
+    match /auditoria/{auditId} {
+      allow read: if isGestao();
+      allow create: if isGestao() && auditoriaFieldsValid(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Empréstimo de SazonCoins com o Judeuzada: cada membro lê e movimenta só
+    // o próprio empréstimo (loans/{uid}); a gestão lê e pode corrigir/apagar.
+    // Transições permitidas ao dono, sempre com atualizadoEm = agora:
+    // criar conta (limite 100), pegar (sem empréstimo ativo, dentro do
+    // limite, devido = principal + 30%, vence em 7 dias), pagar parcial
+    // (devido diminui), quitar (devido 0, pagos +1, limite sobe) e cobrar
+    // vencido (só depois do vencimento, devido 0, sem subir limite).
+    match /loans/{uid} {
+      allow read: if verified() && (request.auth.uid == uid || isFundador());
+      allow create: if ativo() && request.auth.uid == uid
+        && loanFieldsValid(request.resource.data, uid)
+        && request.resource.data.status == 'nenhum'
+        && request.resource.data.principal == 0
+        && request.resource.data.devido == 0
+        && request.resource.data.emprestimosPagos == 0
+        && request.resource.data.historico.size() == 0
+        && request.resource.data.criadoEm >= request.time - duration.value(5, 'm')
+        && request.resource.data.criadoEm <= request.time + duration.value(1, 'm')
+        && request.resource.data.venceEm == request.resource.data.criadoEm
+        && request.resource.data.atualizadoEm == request.time
+        && request.resource.data.ultimoMovimento == 'criacao-conta'
+        && request.resource.data.ultimoValor == 0;
+      // Sem correção manual da gestão: só transições do próprio dono.
+      allow update: if ativo() && request.auth.uid == uid
+            && loanFieldsValid(request.resource.data, uid)
+            && request.resource.data.atualizadoEm == request.time
+            && (
+              // Pegar empréstimo
+              (resource.data.status != 'ativo'
+                && request.resource.data.status == 'ativo'
+                && request.resource.data.principal >= 10
+                && request.resource.data.principal <= resource.data.limite
+                && request.resource.data.principal % 10 == 0
+                && request.resource.data.devido * 10 == request.resource.data.principal * 13
+                && request.resource.data.limite == resource.data.limite
+                && request.resource.data.emprestimosPagos == resource.data.emprestimosPagos
+                && request.resource.data.historico == resource.data.historico
+                && request.resource.data.criadoEm >= request.time - duration.value(5, 'm')
+                && request.resource.data.criadoEm <= request.time + duration.value(1, 'm')
+                && request.resource.data.venceEm
+                     == request.resource.data.criadoEm + duration.value(7, 'd')
+                && request.resource.data.ultimoMovimento == 'emprestimo'
+                && request.resource.data.ultimoValor == request.resource.data.principal)
+              // Pagamento parcial
+              || (resource.data.status == 'ativo'
+                && request.time <= resource.data.venceEm
+                && request.resource.data.status == 'ativo'
+                && request.resource.data.principal == resource.data.principal
+                && request.resource.data.criadoEm == resource.data.criadoEm
+                && request.resource.data.venceEm == resource.data.venceEm
+                && request.resource.data.limite == resource.data.limite
+                && request.resource.data.emprestimosPagos == resource.data.emprestimosPagos
+                && request.resource.data.historico == resource.data.historico
+                && request.resource.data.devido > 0
+                && request.resource.data.devido < resource.data.devido
+                && request.resource.data.ultimoMovimento == 'pagamento'
+                && request.resource.data.ultimoValor
+                     == request.resource.data.devido - resource.data.devido)
+              // Quitação (limite sobe pela fórmula em loanFieldsValid)
+              || (resource.data.status == 'ativo'
+                && request.time <= resource.data.venceEm
+                && request.resource.data.status == 'quitado'
+                && request.resource.data.principal == resource.data.principal
+                && request.resource.data.criadoEm == resource.data.criadoEm
+                && request.resource.data.venceEm == resource.data.venceEm
+                && request.resource.data.devido == 0
+                && request.resource.data.emprestimosPagos == resource.data.emprestimosPagos + 1
+                && request.resource.data.historico.size()
+                     == (resource.data.historico.size() < 20
+                           ? resource.data.historico.size() + 1 : 20)
+                && request.resource.data.ultimoMovimento == 'quitacao'
+                && request.resource.data.ultimoValor == -resource.data.devido)
+              // Cobrança automática de vencido (saldo pode ficar negativo)
+              || (resource.data.status == 'ativo'
+                && request.resource.data.status == 'cobrado'
+                && request.time > resource.data.venceEm
+                && request.resource.data.principal == resource.data.principal
+                && request.resource.data.criadoEm == resource.data.criadoEm
+                && request.resource.data.venceEm == resource.data.venceEm
+                && request.resource.data.devido == 0
+                && request.resource.data.limite == resource.data.limite
+                && request.resource.data.emprestimosPagos == resource.data.emprestimosPagos
+                && request.resource.data.historico.size()
+                     == (resource.data.historico.size() < 20
+                           ? resource.data.historico.size() + 1 : 20)
+                && request.resource.data.ultimoMovimento == 'cobranca'
+                && request.resource.data.ultimoValor == -resource.data.devido)
+            );
+      allow delete: if false;
+    }
+
+    // Contador diário da economia dos jogos: um documento por membro
+    // (users/{uid}/economia/hoje), com o dia dentro dele só avançando.
+    // Cada partida registrada soma 1 no total e no jogo jogado, ganhos do
+    // dia nunca passam de 150 (v2.57: 100 de base + até 50 de bônus de
+    // missões/sequência/evento) e o delta aplicado respeita a redução por
+    // repetição. Atingido o teto, nenhuma partida nova é registrada.
+    // O doc irmão economia/limite guarda bônus social/evento e a
+    // sequência de dias; só o dono escreve, valores limitados.
+    match /users/{uid}/economia/{docId} {
+      allow read: if verified() && (request.auth.uid == uid || isFundador());
+      allow create: if ativo() && request.auth.uid == uid && docId == 'hoje'
+        && economiaFieldsValid(request.resource.data, uid)
+        && request.resource.data.dia >= dataUtcDe(request.time - duration.value(12, 'h'))
+        && request.resource.data.atualizadoEm == request.time
+        && request.resource.data.partidas == 1
+        && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo) == 1
+        && (request.resource.data.ultimoDelta > 0
+              ? request.resource.data.ganhos == request.resource.data.ultimoDelta
+                && request.resource.data.perdas == 0
+              : request.resource.data.ganhos == 0
+                && request.resource.data.perdas == -request.resource.data.ultimoDelta);
+      allow update: if ativo() && request.auth.uid == uid && docId == 'hoje'
+            && economiaFieldsValid(request.resource.data, uid)
+            && request.resource.data.atualizadoEm == request.time
+            && (
+              // Mesmo dia: mais uma partida, dentro do teto de ganho
+              (request.resource.data.dia == resource.data.dia
+                && resource.data.ganhos < 150
+                && request.resource.data.partidas == resource.data.partidas + 1
+                && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo)
+                     == partidasDoJogo(resource.data, request.resource.data.ultimoJogo) + 1
+                && request.resource.data.partidasMemoria >= resource.data.partidasMemoria
+                && request.resource.data.partidasReflexo >= resource.data.partidasReflexo
+                && request.resource.data.partidasQuiz >= resource.data.partidasQuiz
+                && request.resource.data.partidasPesca >= resource.data.partidasPesca
+                && request.resource.data.partidasDuelo >= resource.data.partidasDuelo
+                && request.resource.data.partidasPomba >= resource.data.partidasPomba
+                && request.resource.data.partidasAzagaia >= resource.data.get('partidasAzagaia', 0)
+                && request.resource.data.partidasPenalti >= resource.data.get('partidasPenalti', 0)
+                && request.resource.data.partidasFake >= resource.data.get('partidasFake', 0)
+                && request.resource.data.partidasDrift >= resource.data.get('partidasDrift', 0)
+                && request.resource.data.partidasSaavedra >= resource.data.get('partidasSaavedra', 0)
+                && request.resource.data.ganhos >= resource.data.ganhos
+                && request.resource.data.perdas >= resource.data.perdas
+                && (request.resource.data.ganhos - resource.data.ganhos)
+                     - (request.resource.data.perdas - resource.data.perdas)
+                     == request.resource.data.ultimoDelta
+                && (request.resource.data.ultimoDelta <= 0
+                    || request.resource.data.ultimoDelta
+                         <= ganhoPermitido(partidasDoJogo(resource.data, request.resource.data.ultimoJogo))))
+              // Virada de dia: contador zera e esta é a primeira partida
+              || (request.resource.data.dia > resource.data.dia
+                && request.resource.data.dia >= dataUtcDe(request.time - duration.value(12, 'h'))
+                && request.resource.data.partidas == 1
+                && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo) == 1
+                && (request.resource.data.ultimoDelta > 0
+                      ? request.resource.data.ganhos == request.resource.data.ultimoDelta
+                        && request.resource.data.perdas == 0
+                      : request.resource.data.ganhos == 0
+                        && request.resource.data.perdas == -request.resource.data.ultimoDelta))
+            );
+      // Doc de limite (v2.57): bônus e sequência, só o dono, teto 150.
+      allow create, update: if ativo() && request.auth.uid == uid && docId == 'limite'
+        && request.resource.data.keys().hasOnly(
+             ['uid', 'dia', 'tetoHoje', 'bonusSocial', 'bonusEvento',
+              'sequenciaDias', 'ultimoDiaAtivo', 'atualizadoEm'])
+        && request.resource.data.uid == uid
+        && request.resource.data.dia is string
+        && request.resource.data.dia.size() == 10
+        && request.resource.data.dia <= hojeUtc()
+        && request.resource.data.tetoHoje is int
+        && request.resource.data.tetoHoje >= 100
+        && request.resource.data.tetoHoje <= 150
+        && request.resource.data.bonusSocial in [0, 10]
+        && request.resource.data.bonusEvento in [0, 20]
+        && request.resource.data.sequenciaDias is int
+        && request.resource.data.sequenciaDias >= 0
+        && request.resource.data.sequenciaDias <= 3650
+        && request.resource.data.ultimoDiaAtivo is string
+        && request.resource.data.ultimoDiaAtivo.size() <= 10
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if false;
+    }
+
+
+    // Amigos e mensagens privadas (v2.47): documento por par de uids
+    // ordenados; só os dois participantes leem/escrevem. Regras enxutas.
+    function participante(data) {
+      return ativo() && request.auth.uid in data.get('uids', []);
+    }
+    match /amizades/{pairId} {
+      allow read: if participante(resource.data);
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['uids', 'solicitante', 'status', 'createdAt', 'atualizadoEm'])
+        && request.resource.data.uids is list
+        && request.resource.data.uids.size() == 2
+        && request.auth.uid in request.resource.data.uids
+        && request.resource.data.solicitante == request.auth.uid
+        && request.resource.data.status == 'pendente'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.atualizadoEm == request.time;
+      allow update: if participante(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'atualizadoEm'])
+        && resource.data.status == 'pendente'
+        && request.resource.data.status == 'aceita'
+        && request.auth.uid != resource.data.solicitante
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if participante(resource.data);
+    }
+    match /conversas/{pairId} {
+      allow read: if participante(resource.data);
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['uids', 'ultimaMensagem', 'atualizadoEm'])
+        && request.resource.data.uids is list
+        && request.resource.data.uids.size() == 2
+        && request.auth.uid in request.resource.data.uids
+        && textoValido(request.resource.data.ultimaMensagem, 0, 120)
+        && request.resource.data.atualizadoEm == request.time
+        && get(/databases/$(database)/documents/amizades/$(pairId)).data.status == 'aceita';
+      allow update: if participante(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['ultimaMensagem', 'atualizadoEm'])
+        && textoValido(request.resource.data.ultimaMensagem, 0, 120)
+        && request.resource.data.atualizadoEm == request.time;
+      allow delete: if false;
+      match /mensagens/{msgId} {
+        allow read: if ativo() && request.auth.uid in
+          get(/databases/$(database)/documents/conversas/$(pairId)).data.uids;
+        allow create: if ativo()
+          && request.auth.uid in
+             get(/databases/$(database)/documents/conversas/$(pairId)).data.uids
+          && request.resource.data.keys().hasOnly(
+               ['autorUid', 'autorNick', 'text', 'createdAt'])
+          && request.resource.data.autorUid == request.auth.uid
+          && request.resource.data.autorNick == me().nick
+          && textoValido(request.resource.data.text, 1, 1000)
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // Configuração do app (atualização dentro do app): membro ativo lê;
+    // SÓ o fundador escreve (é daqui que sai o link do APK — gestão
+    // infiltrada não pode apontar o app para um download malicioso).
+    match /config/app {
+      allow read: if verified();
+      allow create, update: if isFundador()
+        && request.resource.data.keys().hasOnly(
+             ['latestVersionCode', 'latestVersionName', 'apkUrl', 'notas', 'obrigatoria'])
+        && request.resource.data.keys().hasAll(
+             ['latestVersionCode', 'latestVersionName', 'apkUrl', 'notas', 'obrigatoria'])
+        && request.resource.data.latestVersionCode is int
+        && request.resource.data.latestVersionCode >= 0
+        && request.resource.data.latestVersionName is string
+        && request.resource.data.latestVersionName.size() <= 30
+        && request.resource.data.apkUrl is string
+        && request.resource.data.apkUrl.size() <= 500
+        && (request.resource.data.apkUrl == ''
+            || request.resource.data.apkUrl.matches('https://.*'))
+        && request.resource.data.notas is string
+        && request.resource.data.notas.size() <= 500
+        && request.resource.data.obrigatoria is bool;
+      allow delete: if isFundador();
+    }
+
+  }
+}
