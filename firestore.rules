@@ -67,24 +67,28 @@ service cloud.firestore {
     // fundador (ativo() já conferido no create; me() é o mesmo get).
     // Não-fundador escrevendo "@todos" no texto não marca ninguém:
     // sininho/worker exigem o campo. Bool obrigatório se presente.
+    // Enxuta (2026-12-30): @todos do Sazon e resposta a comentário
+    // negados — a transação post/comentário + contador anti-spam já
+    // roçava o teto de 1000 expressões e os get() repetidos estouraram.
+    // Um let por valor, sem reler o mesmo documento.
     function mencionaTodosOk(data) {
-      return data.get('mencionaTodos', false) is bool
-        && (data.get('mencionaTodos', false) == false
-            || me().get('cargo', 'membro') == 'fundador');
+      let v = data.get('mencionaTodos', false);
+      return v is bool && (v == false || me().cargo == 'fundador');
     }
     // Resposta a comentário (próxima att): sem os campos = comentário
     // raiz. Com eles, o pai tem de existir, ser do mesmo post, ser raiz
     // (um nível só, sem fio infinito) e o autor registrado tem de ser o
     // autor real do pai (é quem recebe o aviso de resposta).
     function respostaOk(data) {
-      return (!('respostaA' in data) && !('respostaAutorUid' in data))
-        || (textoValido(data.get('respostaA', ''), 1, 128)
-            && exists(/databases/$(database)/documents/comments/$(data.respostaA))
-            && get(/databases/$(database)/documents/comments/$(data.respostaA)).data.postId
-                 == data.postId
-            && !('respostaA' in get(/databases/$(database)/documents/comments/$(data.respostaA)).data)
-            && data.get('respostaAutorUid', '')
-                 == get(/databases/$(database)/documents/comments/$(data.respostaA)).data.authorUid);
+      return !('respostaA' in data)
+        ? !('respostaAutorUid' in data)
+        : respostaPaiOk(data);
+    }
+    function respostaPaiOk(data) {
+      let pai = get(/databases/$(database)/documents/comments/$(data.respostaA)).data;
+      return pai.postId == data.postId
+        && !('respostaA' in pai)
+        && data.get('respostaAutorUid', '') == pai.authorUid;
     }
     // IDs anteriores à v1.8 equivalentes às facções oficiais atuais.
     function canonicalFaction(id) {
@@ -237,13 +241,6 @@ service cloud.firestore {
                 'ultimoChatEm', 'chatJanelaInicio', 'chatNaJanela',
                 'ultimaDenunciaEm', 'denunciaJanelaInicio', 'denunciasNaJanela',
                 'ultimoEventoEm', 'eventoJanelaInicio', 'eventosNaJanela'])
-        && data.keys().hasAll(
-               ['uid', 'ultimaAcao', 'ultimoConteudoId', 'atualizadoEm',
-                'ultimoPostEm', 'postJanelaInicio', 'postsNaJanela',
-                'ultimoComentarioEm', 'comentarioJanelaInicio', 'comentariosNaJanela',
-                'ultimoChatEm', 'chatJanelaInicio', 'chatNaJanela',
-                'ultimaDenunciaEm', 'denunciaJanelaInicio', 'denunciasNaJanela',
-                'ultimoEventoEm', 'eventoJanelaInicio', 'eventosNaJanela'])
         && data.uid == uid
         && data.ultimaAcao in ['post', 'comentario', 'chat', 'denuncia', 'evento']
         && textoValido(data.ultimoConteudoId, 1, 128)
@@ -268,23 +265,24 @@ service cloud.firestore {
     // respeitado, janela de 1h com teto, outras ações intactas.
     function limitesTransicaoValida(antes, depois) {
       let acao = depois.ultimaAcao;
+      let ultimoAntes = ultimoAcao(antes, acao);
+      let janelaAntes = janelaAcao(antes, acao);
+      let contagemAntes = contagemAcao(antes, acao);
+      let contagemDepois = contagemAcao(depois, acao);
       return ultimoAcao(depois, acao) == request.time
-        && (ultimoAcao(antes, acao) == null
-            || ultimoAcao(antes, acao) <= request.time - cooldownAcao(acao))
+        && (ultimoAntes == null
+            || ultimoAntes <= request.time - cooldownAcao(acao))
         && (
-          // Janela nova (primeira ação ou janela anterior vencida)
-          ((janelaAcao(antes, acao) == null
-              || janelaAcao(antes, acao) <= request.time - duration.value(1, 'h'))
+          ((janelaAntes == null
+              || janelaAntes <= request.time - duration.value(1, 'h'))
             && janelaAcao(depois, acao) == request.time
-            && contagemAcao(depois, acao) == 1)
-          // Mesma janela: contagem sobe de 1 em 1, dentro do teto
-          || (janelaAcao(antes, acao) != null
-              && janelaAcao(antes, acao) > request.time - duration.value(1, 'h')
-              && janelaAcao(depois, acao) == janelaAcao(antes, acao)
-              && contagemAcao(depois, acao) == contagemAcao(antes, acao) + 1
-              && contagemAcao(depois, acao) <= tetoHoraAcao(acao))
+            && contagemDepois == 1)
+          || (janelaAntes != null
+              && janelaAntes > request.time - duration.value(1, 'h')
+              && janelaAcao(depois, acao) == janelaAntes
+              && contagemDepois == contagemAntes + 1
+              && contagemDepois <= tetoHoraAcao(acao))
         )
-        // As outras ações não mudam nesta transação
         && (acao == 'post'
               || (depois.ultimoPostEm == antes.ultimoPostEm
                   && depois.postJanelaInicio == antes.postJanelaInicio
@@ -309,10 +307,10 @@ service cloud.firestore {
     // O conteúdo só nasce se o contador foi atualizado NESTA transação para
     // esta ação e apontando para o ID deste documento.
     function limiteOk(acao, conteudoId) {
-      return existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade)
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.ultimaAcao == acao
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.atualizadoEm == request.time
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data.ultimoConteudoId == conteudoId;
+      let depois = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/limites/atividade).data;
+      return depois.ultimaAcao == acao
+        && depois.atualizadoEm == request.time
+        && depois.ultimoConteudoId == conteudoId;
     }
     // Curtir/confirmar presença: só o próprio uid entra ou sai da lista.
     function apenasMeuUidMudou(antes, depois) {
@@ -1487,7 +1485,7 @@ service cloud.firestore {
         // Pedido de @todos só nasce de fundador (worker reconfere).
         && (!(request.resource.data.tipo in
                ['mencao_todos_post', 'mencao_todos_comentario'])
-            || me().get('cargo', 'membro') == 'fundador')
+            || me().cargo == 'fundador')
         && request.resource.data.status == 'pendente'
         && request.resource.data.tentativas == 0
         && request.resource.data.criadoEm == request.time;
