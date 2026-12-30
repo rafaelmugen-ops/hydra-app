@@ -63,6 +63,29 @@ service cloud.firestore {
     function isGestao() {
       return ativo() && me().cargo in ['gestao', 'fundador'];
     }
+    // @todos (próxima att): campo mencionaTodos só pode ser true de
+    // fundador (ativo() já conferido no create; me() é o mesmo get).
+    // Não-fundador escrevendo "@todos" no texto não marca ninguém:
+    // sininho/worker exigem o campo. Bool obrigatório se presente.
+    function mencionaTodosOk(data) {
+      return data.get('mencionaTodos', false) is bool
+        && (data.get('mencionaTodos', false) == false
+            || me().get('cargo', 'membro') == 'fundador');
+    }
+    // Resposta a comentário (próxima att): sem os campos = comentário
+    // raiz. Com eles, o pai tem de existir, ser do mesmo post, ser raiz
+    // (um nível só, sem fio infinito) e o autor registrado tem de ser o
+    // autor real do pai (é quem recebe o aviso de resposta).
+    function respostaOk(data) {
+      return (!('respostaA' in data) && !('respostaAutorUid' in data))
+        || (textoValido(data.get('respostaA', ''), 1, 128)
+            && exists(/databases/$(database)/documents/comments/$(data.respostaA))
+            && get(/databases/$(database)/documents/comments/$(data.respostaA)).data.postId
+                 == data.postId
+            && !('respostaA' in get(/databases/$(database)/documents/comments/$(data.respostaA)).data)
+            && data.get('respostaAutorUid', '')
+                 == get(/databases/$(database)/documents/comments/$(data.respostaA)).data.authorUid);
+    }
     // IDs anteriores à v1.8 equivalentes às facções oficiais atuais.
     function canonicalFaction(id) {
       return id == 'regicide' ? 'regicide-dragons'
@@ -362,9 +385,11 @@ service cloud.firestore {
         && request.resource.data.sazonCoins - resource.data.sazonCoins == loan.get('ultimoValor', 0);
     }
 
-    // Economia dos jogos (v2.7, rebalanceada na v2.12): teto de ganho de
-    // 100 SC/dia, valores por partida entre -8 e +30 SC, recompensa
-    // reduzida por repetição do mesmo
+    // Economia dos jogos (v2.7, rebalanceada na v2.12; v2.67; próxima
+    // att): teto comum de ganho de 150 SC/dia, até 200 com bônus; depois
+    // do teto, ganho pequeno sem limite em `ganhosExtra` (+2/partida
+    // positiva, +4 em partida boa, sem perda), valores por partida entre
+    // -8 e +30 SC, recompensa reduzida por repetição do mesmo
     // jogo no dia. O contador fica em users/{uid}/economia/hoje, com o dia
     // (AAAA-MM-DD local) guardado no documento e só avançando.
     function pad2(n) {
@@ -381,7 +406,7 @@ service cloud.firestore {
       // Enxuta (teto de 1000 expressões): soma das partidas por jogo e
       // limites de ganhos/delta são as travas que importam.
       return data.keys().hasOnly(
-               ['uid', 'dia', 'ganhos', 'perdas', 'partidas', 'partidasMemoria',
+               ['uid', 'dia', 'ganhos', 'ganhosExtra', 'perdas', 'partidas', 'partidasMemoria',
                 'partidasReflexo', 'partidasQuiz', 'partidasPesca', 'partidasDuelo',
                 'partidasPomba', 'partidasAzagaia', 'partidasPenalti',
                 'partidasFake', 'partidasDrift', 'partidasSaavedra',
@@ -390,7 +415,9 @@ service cloud.firestore {
         && data.get('dia', '') is string && data.get('dia', '').size() == 10
         && data.get('dia', '') <= hojeUtc()
         && data.get('ganhos', -1) is int
-        && data.get('ganhos', -1) >= 0 && data.get('ganhos', -1) <= 150
+        && data.get('ganhos', -1) >= 0 && data.get('ganhos', -1) <= 200
+        // Extra pós-limite: sem teto diário (docs antigos não têm o campo)
+        && data.get('ganhosExtra', 0) is int && data.get('ganhosExtra', 0) >= 0
         && data.get('perdas', -1) is int && data.get('perdas', -1) >= 0
         && data.get('partidas', -1) is int && data.get('partidas', -1) >= 0
         && data.get('partidas', -1) == data.get('partidasMemoria', 0)
@@ -896,7 +923,8 @@ service cloud.firestore {
       allow read: if ativo();
       allow create: if ativo()
         && request.resource.data.keys().hasOnly(
-             ['authorUid', 'authorNick', 'espaco', 'text', 'foto', 'likes', 'createdAt'])
+             ['authorUid', 'authorNick', 'espaco', 'text', 'foto', 'likes', 'createdAt',
+              'mencionaTodos'])
         && request.resource.data.keys().hasAll(
              ['authorUid', 'authorNick', 'espaco', 'text', 'likes', 'createdAt'])
         && request.resource.data.authorUid == request.auth.uid
@@ -909,12 +937,26 @@ service cloud.firestore {
         && (request.resource.data.text.size() > 0 || 'foto' in request.resource.data)
         && request.resource.data.likes is list
         && request.resource.data.likes.size() == 0
+        && mencionaTodosOk(request.resource.data)
         && request.resource.data.createdAt == request.time
         && limiteOk('post', postId);
-      // Curtir: só o próprio uid entra/sai. Nada mais é editável.
+      // Curtir: só o próprio uid entra/sai.
       allow update: if ativo()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
         && apenasMeuUidMudou(resource.data.likes, request.resource.data.likes);
+      // Editar (próxima att): só o autor, só o texto (+ editedAt do
+      // servidor e o @todos recalculado). Foto, autor, likes e data de
+      // criação não mudam; texto novo tem que ser diferente e o post
+      // não pode ficar vazio sem foto.
+      allow update: if ativo()
+        && resource.data.authorUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['text', 'editedAt', 'mencionaTodos'])
+        && textoValido(request.resource.data.text, 0, 5000)
+        && request.resource.data.text != resource.data.text
+        && (request.resource.data.text.size() > 0 || 'foto' in resource.data)
+        && request.resource.data.editedAt == request.time
+        && mencionaTodosOk(request.resource.data);
       // Excluir: autor, ou gestão/fundador com auditoria no mesmo lote.
       allow delete: if ativo()
         && (resource.data.authorUid == request.auth.uid
@@ -929,18 +971,28 @@ service cloud.firestore {
       allow read: if ativo();
       allow create: if ativo()
         && request.resource.data.keys().hasOnly(
-             ['postId', 'authorUid', 'authorNick', 'text', 'likes', 'createdAt'])
+             ['postId', 'authorUid', 'authorNick', 'text', 'foto', 'likes', 'createdAt',
+              'mencionaTodos', 'respostaA', 'respostaAutorUid'])
         && request.resource.data.keys().hasAll(
              ['postId', 'authorUid', 'authorNick', 'text', 'createdAt'])
         && request.resource.data.authorUid == request.auth.uid
         && request.resource.data.authorNick == me().nick
         && textoValido(request.resource.data.postId, 1, 128)
         && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
-        && textoValido(request.resource.data.text, 1, 1000)
+        && textoValido(request.resource.data.text, 0, 1000)
+        // Imagem no comentário (próxima att): JPEG reduzido, teto bem
+        // menor que o da foto de post (500000) para não poluir/pesar.
+        // Texto pode ir vazio se houver imagem (igual ao post).
+        && (!('foto' in request.resource.data)
+            || fotoValida(request.resource.data.foto, 200000)
+               && request.resource.data.foto != '')
+        && (request.resource.data.text.size() > 0 || 'foto' in request.resource.data)
         // Curtidas (v2.62): nasce vazio; cliente antigo sem o campo ok.
         && (!('likes' in request.resource.data)
             || (request.resource.data.likes is list
                 && request.resource.data.likes.size() == 0))
+        && mencionaTodosOk(request.resource.data)
+        && respostaOk(request.resource.data)
         && request.resource.data.createdAt == request.time
         && limiteOk('comentario', commentId);
       // Curtir comentário: só o próprio uid entra/sai, igual ao post.
@@ -1246,9 +1298,12 @@ service cloud.firestore {
     // Contador diário da economia dos jogos: um documento por membro
     // (users/{uid}/economia/hoje), com o dia dentro dele só avançando.
     // Cada partida registrada soma 1 no total e no jogo jogado, ganhos do
-    // dia nunca passam de 150 (v2.57: 100 de base + até 50 de bônus de
+    // dia nunca passam de 200 (v2.67: 150 de base + até 50 de bônus de
     // missões/sequência/evento) e o delta aplicado respeita a redução por
-    // repetição. Atingido o teto, nenhuma partida nova é registrada.
+    // repetição. Depois do teto (próxima att), a partida segue registrada
+    // com ganho extra de no máximo +4 em `ganhosExtra`, sem limite de
+    // partidas e sem perda; o extra nunca soma com ganho normal além do
+    // delta permitido, então forjar o extra não rende mais que o fluxo.
     // O doc irmão economia/limite guarda bônus social/evento e a
     // sequência de dias; só o dono escreve, valores limitados.
     match /users/{uid}/economia/{docId} {
@@ -1258,6 +1313,7 @@ service cloud.firestore {
         && request.resource.data.dia >= dataUtcDe(request.time - duration.value(12, 'h'))
         && request.resource.data.atualizadoEm == request.time
         && request.resource.data.partidas == 1
+        && request.resource.data.get('ganhosExtra', 0) == 0
         && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo) == 1
         && (request.resource.data.ultimoDelta > 0
               ? request.resource.data.ganhos == request.resource.data.ultimoDelta
@@ -1270,7 +1326,6 @@ service cloud.firestore {
             && (
               // Mesmo dia: mais uma partida, dentro do teto de ganho
               (request.resource.data.dia == resource.data.dia
-                && resource.data.ganhos < 150
                 && request.resource.data.partidas == resource.data.partidas + 1
                 && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo)
                      == partidasDoJogo(resource.data, request.resource.data.ultimoJogo) + 1
@@ -1287,16 +1342,29 @@ service cloud.firestore {
                 && request.resource.data.partidasSaavedra >= resource.data.get('partidasSaavedra', 0)
                 && request.resource.data.ganhos >= resource.data.ganhos
                 && request.resource.data.perdas >= resource.data.perdas
+                && request.resource.data.get('ganhosExtra', 0)
+                     >= resource.data.get('ganhosExtra', 0)
+                && request.resource.data.get('ganhosExtra', 0)
+                     - resource.data.get('ganhosExtra', 0) <= 4
                 && (request.resource.data.ganhos - resource.data.ganhos)
+                     + (request.resource.data.get('ganhosExtra', 0)
+                        - resource.data.get('ganhosExtra', 0))
                      - (request.resource.data.perdas - resource.data.perdas)
                      == request.resource.data.ultimoDelta
+                && (request.resource.data.get('ganhosExtra', 0)
+                      == resource.data.get('ganhosExtra', 0)
+                    || request.resource.data.perdas == resource.data.perdas)
                 && (request.resource.data.ultimoDelta <= 0
                     || request.resource.data.ultimoDelta
-                         <= ganhoPermitido(partidasDoJogo(resource.data, request.resource.data.ultimoJogo))))
+                         <= ganhoPermitido(partidasDoJogo(resource.data, request.resource.data.ultimoJogo))
+                    || (request.resource.data.get('ganhosExtra', 0)
+                          > resource.data.get('ganhosExtra', 0)
+                        && request.resource.data.ultimoDelta <= 4)))
               // Virada de dia: contador zera e esta é a primeira partida
               || (request.resource.data.dia > resource.data.dia
                 && request.resource.data.dia >= dataUtcDe(request.time - duration.value(12, 'h'))
                 && request.resource.data.partidas == 1
+                && request.resource.data.get('ganhosExtra', 0) == 0
                 && partidasDoJogo(request.resource.data, request.resource.data.ultimoJogo) == 1
                 && (request.resource.data.ultimoDelta > 0
                       ? request.resource.data.ganhos == request.resource.data.ultimoDelta
@@ -1304,7 +1372,7 @@ service cloud.firestore {
                       : request.resource.data.ganhos == 0
                         && request.resource.data.perdas == -request.resource.data.ultimoDelta))
             );
-      // Doc de limite (v2.57): bônus e sequência, só o dono, teto 150.
+      // Doc de limite (v2.57; v2.67): bônus e sequência, só o dono, 150–200.
       allow create, update: if ativo() && request.auth.uid == uid && docId == 'limite'
         && request.resource.data.keys().hasOnly(
              ['uid', 'dia', 'tetoHoje', 'bonusSocial', 'bonusEvento',
@@ -1314,8 +1382,8 @@ service cloud.firestore {
         && request.resource.data.dia.size() == 10
         && request.resource.data.dia <= hojeUtc()
         && request.resource.data.tetoHoje is int
-        && request.resource.data.tetoHoje >= 100
-        && request.resource.data.tetoHoje <= 150
+        && request.resource.data.tetoHoje >= 150
+        && request.resource.data.tetoHoje <= 200
         && request.resource.data.bonusSocial in [0, 10]
         && request.resource.data.bonusEvento in [0, 20]
         && request.resource.data.sequenciaDias is int
@@ -1332,6 +1400,19 @@ service cloud.firestore {
     // ordenados; só os dois participantes leem/escrevem. Regras enxutas.
     function participante(data) {
       return ativo() && request.auth.uid in data.get('uids', []);
+    }
+    // Par com amizade aceita (v2.67): get() sem exists() em documento
+    // ausente quebra a avaliação e nega tudo — era a DM nova (conversa
+    // ainda sem documento) morrendo na leitura das mensagens.
+    function parAceito(pairId) {
+      return exists(/databases/$(database)/documents/amizades/$(pairId))
+        && get(/databases/$(database)/documents/amizades/$(pairId)).data.status == 'aceita'
+        && request.auth.uid in get(/databases/$(database)/documents/amizades/$(pairId)).data.get('uids', []);
+    }
+    function conversaParticipante(pairId) {
+      return (exists(/databases/$(database)/documents/conversas/$(pairId))
+            && request.auth.uid in get(/databases/$(database)/documents/conversas/$(pairId)).data.get('uids', []))
+        || parAceito(pairId);
     }
     match /amizades/{pairId} {
       allow read: if participante(resource.data);
@@ -1368,7 +1449,7 @@ service cloud.firestore {
         && request.auth.uid in request.resource.data.uids
         && textoValido(request.resource.data.ultimaMensagem, 0, 120)
         && request.resource.data.atualizadoEm == request.time
-        && get(/databases/$(database)/documents/amizades/$(pairId)).data.status == 'aceita'
+        && parAceito(pairId)
         && request.resource.data.uids
              == get(/databases/$(database)/documents/amizades/$(pairId)).data.uids;
       allow update: if participante(resource.data)
@@ -1378,11 +1459,9 @@ service cloud.firestore {
         && request.resource.data.atualizadoEm == request.time;
       allow delete: if false;
       match /mensagens/{msgId} {
-        allow read: if ativo() && request.auth.uid in
-          get(/databases/$(database)/documents/conversas/$(pairId)).data.uids;
+        allow read: if ativo() && conversaParticipante(pairId);
         allow create: if ativo()
-          && request.auth.uid in
-             get(/databases/$(database)/documents/conversas/$(pairId)).data.uids
+          && conversaParticipante(pairId)
           && request.resource.data.keys().hasOnly(
                ['autorUid', 'autorNick', 'text', 'createdAt'])
           && request.resource.data.autorUid == request.auth.uid
@@ -1393,6 +1472,32 @@ service cloud.firestore {
       }
     }
 
+    // Fila de push automático: o app só REGISTRA o pedido (actor = ele
+    // mesmo); o worker externo confere a ação real antes de enviar, então
+    // pedido forjado não vira notificação. Ninguém lê/edita pelo cliente.
+    match /pushFila/{pedidoId} {
+      allow create: if ativo()
+        && request.resource.data.keys().hasOnly(
+             ['tipo', 'actorUid', 'eventId', 'postId', 'commentId',
+              'status', 'tentativas', 'criadoEm'])
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.tipo in
+             ['evento', 'curtida_post', 'curtida_comentario', 'comentario',
+              'mencao_todos_post', 'mencao_todos_comentario']
+        // Pedido de @todos só nasce de fundador (worker reconfere).
+        && (!(request.resource.data.tipo in
+               ['mencao_todos_post', 'mencao_todos_comentario'])
+            || me().get('cargo', 'membro') == 'fundador')
+        && request.resource.data.status == 'pendente'
+        && request.resource.data.tentativas == 0
+        && request.resource.data.criadoEm == request.time;
+      allow read, update, delete: if false;
+    }
+    // Estado do worker (reset diário de SC): só a conta de serviço.
+    match /pushEstado/{docId} {
+      allow read, write: if false;
+    }
+
     // Configuração do app (atualização dentro do app): membro ativo lê;
     // SÓ o fundador escreve (é daqui que sai o link do APK — gestão
     // infiltrada não pode apontar o app para um download malicioso).
@@ -1400,7 +1505,8 @@ service cloud.firestore {
       allow read: if verified();
       allow create, update: if isFundador()
         && request.resource.data.keys().hasOnly(
-             ['latestVersionCode', 'latestVersionName', 'apkUrl', 'notas', 'obrigatoria'])
+             ['latestVersionCode', 'latestVersionName', 'apkUrl', 'notas', 'obrigatoria',
+              'onesignalAppId'])
         && request.resource.data.keys().hasAll(
              ['latestVersionCode', 'latestVersionName', 'apkUrl', 'notas', 'obrigatoria'])
         && request.resource.data.latestVersionCode is int
@@ -1413,7 +1519,9 @@ service cloud.firestore {
             || request.resource.data.apkUrl.matches('https://.*'))
         && request.resource.data.notas is string
         && request.resource.data.notas.size() <= 500
-        && request.resource.data.obrigatoria is bool;
+        && request.resource.data.obrigatoria is bool
+        && (!('onesignalAppId' in request.resource.data)
+            || textoValido(request.resource.data.onesignalAppId, 0, 100));
       allow delete: if isFundador();
     }
 
