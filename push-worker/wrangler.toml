@@ -1,0 +1,21 @@
+name = "hydra-push-worker"
+main = "src/worker.js"
+compatibility_date = "2026-12-30"
+workers_dev = true
+
+# Cron de 1 em 1 minuto: processa a fila pushFila e o reset diário de SC.
+# Plano gratuito do Cloudflare cobre com folga (1.440 execuções/dia).
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Públicos (App ID já vai dentro do app; project id é público).
+ONESIGNAL_APP_ID = "29fc97dd-2b67-4c18-a756-d7bcf6fe62b8"
+FIREBASE_PROJECT_ID = "hydra-gaming-a8885"
+# Hora (America/Sao_Paulo) do aviso "limite de SC resetou". Reset é à
+# meia-noite; avisar às 8h não acorda ninguém. Troque se o Rafael quiser.
+RESET_SC_HORA_SP = "8"
+
+# Segredos — NUNCA neste arquivo nem no repositório. Cadastrar com:
+#   npx wrangler secret put ONESIGNAL_REST_API_KEY
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_JSON

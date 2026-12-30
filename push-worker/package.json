@@ -1,0 +1,1 @@
+{"name":"hydra-push-worker","private":true,"scripts":{"deploy":"npx wrangler deploy","dev":"npx wrangler dev --test-scheduled","test":"node --test"},"type":"module","devDependencies":{"wrangler":"4.177.0"}}
