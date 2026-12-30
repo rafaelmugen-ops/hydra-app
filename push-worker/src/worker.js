@@ -165,6 +165,7 @@ function codificar(valor) {
 
 class Firestore {
   constructor(env, token) {
+    this.projeto = env.FIREBASE_PROJECT_ID;
     this.base = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
     this.token = token;
   }
@@ -221,15 +222,31 @@ class Firestore {
     await this.chamar(`/${caminhoDoc}?${mascara}`, {
       method: 'PATCH',
       body: JSON.stringify({
+        // name é obrigatório no corpo do PATCH REST; sem ele a escrita
+        // falha e o estado nunca era gravado (spam a cada minuto).
+        name: `projects/${this.projeto}/databases/(default)/documents/${caminhoDoc}`,
         fields: Object.fromEntries(Object.entries(campos).map(([k, v]) => [k, codificar(v)])),
       }),
     });
+  }
+  /** Cria documento só se não existir (reivindicação atômica). false = já existia. */
+  async criarSeNaoExiste(colecao, id, campos) {
+    const resp = await fetch(`${this.base}/${colecao}?documentId=${encodeURIComponent(id)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: Object.fromEntries(Object.entries(campos).map(([k, v]) => [k, codificar(v)])),
+      }),
+    });
+    if (resp.status === 409) return false;
+    if (!resp.ok) throw new Error(`Firestore ${resp.status}: ${(await resp.text()).slice(0, 300)}`);
+    return true;
   }
 }
 
 /* ---------------- OneSignal ---------------- */
 
-async function enviarOneSignal(env, uids, notificacao) {
+async function enviarOneSignal(env, uids, notificacao, chaveIdempotencia = null) {
   let entregues = 0;
   for (let i = 0; i < uids.length; i += 500) {
     const lote = uids.slice(i, i + 500);
@@ -238,6 +255,7 @@ async function enviarOneSignal(env, uids, notificacao) {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Key ${env.ONESIGNAL_REST_API_KEY}`,
+        ...(chaveIdempotencia ? { 'Idempotency-Key': `${chaveIdempotencia}-${i}` } : {}),
       },
       body: JSON.stringify({
         app_id: env.ONESIGNAL_APP_ID,
@@ -295,7 +313,7 @@ async function processarPedido(env, db, pedido) {
     const n = montarNotificacao('evento', {
       titulo: evento.title, quando: formatarQuando(evento.startsAt), eventId: pedido.eventId,
     });
-    return { enviados: uids.length ? await enviarOneSignal(env, uids, n) : 0 };
+    return { enviados: uids.length ? await enviarOneSignal(env, uids, n, pedido.id) : 0 };
   }
 
   if (tipo === 'mencao_todos_post' || tipo === 'mencao_todos_comentario') {
@@ -315,7 +333,7 @@ async function processarPedido(env, db, pedido) {
       actorNick, postId: pedido.postId, commentId: pedido.commentId,
       trecho: trecho(alvo.text),
     });
-    return { enviados: uids.length ? await enviarOneSignal(env, uids, n) : 0 };
+    return { enviados: uids.length ? await enviarOneSignal(env, uids, n, pedido.id) : 0 };
   }
 
   if (tipo === 'curtida_post' || tipo === 'curtida_comentario') {
@@ -330,7 +348,7 @@ async function processarPedido(env, db, pedido) {
       actorNick, postId: tipo === 'curtida_post' ? pedido.postId : alvo.postId,
       commentId: pedido.commentId,
     });
-    return { enviados: await enviarOneSignal(env, [destino], n) };
+    return { enviados: await enviarOneSignal(env, [destino], n, pedido.id) };
   }
 
   // comentario: alguém comentou (respondeu) o post de outra pessoa.
@@ -361,7 +379,7 @@ async function processarPedido(env, db, pedido) {
     actorNick, postId: pedido.postId, commentId: pedido.commentId,
     trecho: trecho(comentario.text), ehResposta,
   });
-  return { enviados: await enviarOneSignal(env, [destino], n) };
+  return { enviados: await enviarOneSignal(env, [destino], n, pedido.id) };
 }
 
 async function processarFila(env, db) {
@@ -393,17 +411,30 @@ async function processarFila(env, db) {
   return pendentes.length + presos.length;
 }
 
-async function processarResetSC(env, db) {
-  const { dia, hora } = agoraSP();
+export async function processarResetSC(env, db, enviar = enviarOneSignal, agora = new Date()) {
+  const { dia, hora } = agoraSP(agora);
   const horaAlvo = Number(env.RESET_SC_HORA_SP ?? 8);
-  if (hora < horaAlvo) return false;
-  const estado = await db.ler('pushEstado/resetSc');
-  if (estado?.dia === dia) return false;
+  // Janela de 3h a partir da hora alvo: fora dela não envia (evita
+  // disparo atrasado/spam se o worker voltar no meio do dia).
+  if (hora < horaAlvo || hora >= horaAlvo + 3) return false;
+  // Reivindicação atômica ANTES de enviar: documento do dia só nasce
+  // uma vez; cron repetido/concorrente encontra 409 e não reenvia.
+  // Se o envio falhar depois da reivindicação, perde o aviso do dia
+  // (preferível a spam a cada minuto).
+  const reivindicou = await db.criarSeNaoExiste('pushEstado', `resetSc-${dia}`, {
+    dia, status: 'processando', reivindicadoEm: new Date().toISOString(),
+  });
+  if (!reivindicou) return false;
   const uids = await todosQuePodemReceber(db);
   const enviados = uids.length
-    ? await enviarOneSignal(env, uids, montarNotificacao('reset_sc', {}))
+    ? await enviar(env, uids, montarNotificacao('reset_sc', {}), `reset-sc-${dia}`)
     : 0;
-  await db.gravar('pushEstado/resetSc', { dia, enviados, enviadoEm: new Date().toISOString() });
+  await db.gravar(`pushEstado/resetSc-${dia}`, {
+    status: 'enviado', enviados, enviadoEm: new Date().toISOString(),
+  }).catch((err) => console.error('resetSc gravar estado', err));
+  // Espelho legado p/ leitura humana.
+  await db.gravar('pushEstado/resetSc', { dia, enviados, enviadoEm: new Date().toISOString() })
+    .catch(() => undefined);
   return true;
 }
 
