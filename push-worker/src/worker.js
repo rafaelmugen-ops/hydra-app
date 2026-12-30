@@ -268,9 +268,14 @@ async function enviarOneSignal(env, uids, notificacao, chaveIdempotencia = null)
       }),
     });
     const corpo = await resp.json().catch(() => ({}));
-    if (!resp.ok || corpo.errors) {
+    // OneSignal responde 200 com id/recipients E errors parcial (ex.:
+    // external_ids inválidos num envio p/ todos) DEPOIS de entregar.
+    // Tratar isso como falha fazia a fila reenviar a cada minuto (spam
+    // @todos 5x). Com id presente = enviado; só falha sem id.
+    if (!resp.ok || !corpo.id) {
       throw new Error(`OneSignal ${resp.status}: ${JSON.stringify(corpo).slice(0, 300)}`);
     }
+    if (corpo.errors) console.warn('OneSignal erro parcial (entregue)', JSON.stringify(corpo.errors).slice(0, 300));
     entregues += corpo.recipients ?? 0;
   }
   return entregues;
@@ -297,7 +302,7 @@ async function todosQuePodemReceber(db, excluirUid = null) {
 
 /* ---------------- fila ---------------- */
 
-async function processarPedido(env, db, pedido) {
+async function processarPedido(env, db, pedido, enviar = enviarOneSignal) {
   const { tipo, actorUid } = pedido;
   if (!TIPOS.has(tipo) || typeof actorUid !== 'string' || !actorUid) {
     return { descartar: 'pedido inválido' };
@@ -313,7 +318,7 @@ async function processarPedido(env, db, pedido) {
     const n = montarNotificacao('evento', {
       titulo: evento.title, quando: formatarQuando(evento.startsAt), eventId: pedido.eventId,
     });
-    return { enviados: uids.length ? await enviarOneSignal(env, uids, n, pedido.id) : 0 };
+    return { enviados: uids.length ? await enviar(env, uids, n, pedido.id) : 0 };
   }
 
   if (tipo === 'mencao_todos_post' || tipo === 'mencao_todos_comentario') {
@@ -333,7 +338,7 @@ async function processarPedido(env, db, pedido) {
       actorNick, postId: pedido.postId, commentId: pedido.commentId,
       trecho: trecho(alvo.text),
     });
-    return { enviados: uids.length ? await enviarOneSignal(env, uids, n, pedido.id) : 0 };
+    return { enviados: uids.length ? await enviar(env, uids, n, pedido.id) : 0 };
   }
 
   if (tipo === 'curtida_post' || tipo === 'curtida_comentario') {
@@ -348,7 +353,7 @@ async function processarPedido(env, db, pedido) {
       actorNick, postId: tipo === 'curtida_post' ? pedido.postId : alvo.postId,
       commentId: pedido.commentId,
     });
-    return { enviados: await enviarOneSignal(env, [destino], n, pedido.id) };
+    return { enviados: await enviar(env, [destino], n, pedido.id) };
   }
 
   // comentario: alguém comentou (respondeu) o post de outra pessoa.
@@ -379,21 +384,43 @@ async function processarPedido(env, db, pedido) {
     actorNick, postId: pedido.postId, commentId: pedido.commentId,
     trecho: trecho(comentario.text), ehResposta,
   });
-  return { enviados: await enviarOneSignal(env, [destino], n, pedido.id) };
+  return { enviados: await enviar(env, [destino], n, pedido.id) };
 }
 
-async function processarFila(env, db) {
+export async function processarFila(env, db, enviar = enviarOneSignal) {
   const pendentes = await db.consultar('pushFila', 'status', 'pendente', 50);
   // Presos em "processando" há +15 min (worker caiu no meio): tenta de novo.
   const presos = (await db.consultar('pushFila', 'status', 'processando', 50))
     .filter((p) => Date.now() - Date.parse(p.processandoEm ?? 0) > 15 * 60_000);
   for (const pedido of [...pendentes, ...presos]) {
     const tentativas = (pedido.tentativas ?? 0) + 1;
+    // Claim atômico ANTES de processar/enviar (todos os tipos, igual ao
+    // reset SC): documento pushEstado/fila-{id} só nasce uma vez. Se o
+    // status final não gravar, o OneSignal der erro depois de entregar
+    // ou o cron repetir/concorrer, o 409 impede reenvio — nunca spam.
+    // Preço: falha transitória após o claim perde esse push (preferível).
+    let reivindicou;
+    try {
+      reivindicou = await db.criarSeNaoExiste('pushEstado', `fila-${pedido.id}`, {
+        pedidoId: pedido.id, tipo: pedido.tipo ?? '', status: 'processando',
+        reivindicadoEm: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('pushFila claim', pedido.id, err);
+      continue; // sem claim confirmado, NÃO envia (anti-spam)
+    }
+    if (!reivindicou) {
+      await db.gravar(`pushFila/${pedido.id}`, {
+        status: 'descartado', erro: 'duplicado: claim já existia',
+        processadoEm: new Date().toISOString(),
+      }).catch(() => undefined);
+      continue;
+    }
     try {
       await db.gravar(`pushFila/${pedido.id}`, {
         status: 'processando', tentativas, processandoEm: new Date().toISOString(),
       });
-      const resultado = await processarPedido(env, db, pedido);
+      const resultado = await processarPedido(env, db, pedido, enviar);
       await db.gravar(`pushFila/${pedido.id}`, {
         status: resultado.descartar ? 'descartado' : 'enviado',
         enviados: resultado.enviados ?? 0,
@@ -402,8 +429,9 @@ async function processarFila(env, db) {
       });
     } catch (err) {
       console.error('pushFila', pedido.id, err);
+      // Claim já consumido: NUNCA voltar p/ pendente (reenviaria).
       await db.gravar(`pushFila/${pedido.id}`, {
-        status: tentativas >= 5 ? 'erro' : 'pendente',
+        status: 'erro',
         erro: String(err?.message ?? err).slice(0, 300),
       }).catch(() => undefined);
     }
