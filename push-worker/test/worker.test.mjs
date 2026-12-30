@@ -134,3 +134,85 @@ test('curtida: claim vale p/ todos os tipos', async () => {
   await processarFila({}, db, enviar);
   assert.equal(envios, 1);
 });
+
+import { textoMencionaNick } from '../src/worker.js';
+
+test('marcação individual: texto e abertura no post/comentário', () => {
+  const p = montarNotificacao('mencao_post', { actorNick: 'Sazon', postId: 'p1', trecho: '@TyR treino' });
+  assert.match(p.texto, /Sazon marcou você num post/);
+  assert.match(p.url, /\?post=p1$/);
+  const c = montarNotificacao('mencao_comentario', { actorNick: 'Sazon', postId: 'p1', commentId: 'c1' });
+  assert.match(c.texto, /marcou você num comentário/);
+  assert.match(c.url, /comment=c1$/);
+});
+
+test('textoMencionaNick: fronteira, acento e link', () => {
+  assert.equal(textoMencionaNick('@TyR bora', 'TyR'), true);
+  assert.equal(textoMencionaNick('oi (@Zé da Caixa) vem', 'Zé da Caixa'), true);
+  assert.equal(textoMencionaNick('@Leonardo oi', 'Leo'), false);
+  assert.equal(textoMencionaNick('veja https://youtube.com/@TyR', 'TyR'), false);
+  assert.equal(textoMencionaNick('email@TyR.com', 'TyR'), false);
+});
+
+// Marcação individual na fila: post do sazon marcando @TyR (u1).
+function fakeDbMencao(pedido, textoPost = '@TyR treino hoje') {
+  const docs = new Map();
+  return {
+    docs,
+    async criarSeNaoExiste(colecao, id, campos) {
+      const k = `${colecao}/${id}`;
+      if (docs.has(k)) return false;
+      docs.set(k, campos); return true;
+    },
+    async gravar(caminho, campos) { docs.set(caminho, { ...(docs.get(caminho) ?? {}), ...campos }); },
+    async consultar(_c, _campo, valor) { return valor === 'pendente' ? [pedido] : []; },
+    async listar() { return [{ id: 'sazon' }, { id: 'u1' }]; },
+    async ler(caminho) {
+      if (caminho === 'users/sazon') return { nick: 'Sazon', cargo: 'fundador' };
+      if (caminho === 'users/u1') return { nick: 'TyR' };
+      if (caminho.endsWith('privado/notificacoes')) return { ativo: true };
+      if (caminho === 'posts/p1') return { authorUid: 'sazon', text: textoPost, likes: [] };
+      if (caminho === 'comments/c1') return { authorUid: 'sazon', postId: 'p1', text: '@TyR olha isso', likes: [] };
+      return null;
+    },
+  };
+}
+
+test('marcação em post: envia 1x p/ o destino (external_id), cron repetido não reenvia', async () => {
+  const pedido = { id: 'mencao-post-p1-u1', tipo: 'mencao_post', actorUid: 'sazon', postId: 'p1', destinoUid: 'u1', tentativas: 0 };
+  const db = fakeDbMencao(pedido); const destinos = [];
+  const enviar = async (_env, uids) => { destinos.push(...uids); return uids.length; };
+  await processarFila({}, db, enviar);
+  assert.equal(db.docs.get('pushFila/mencao-post-p1-u1').status, 'enviado');
+  await processarFila({}, db, enviar);
+  assert.deepEqual(destinos, ['u1']);
+});
+
+test('marcação forjada (texto não marca o destino) não envia', async () => {
+  const pedido = { id: 'mencao-post-p1-u1', tipo: 'mencao_post', actorUid: 'sazon', postId: 'p1', destinoUid: 'u1', tentativas: 0 };
+  const db = fakeDbMencao(pedido, 'post sem marcar ninguém'); let envios = 0;
+  await processarFila({}, db, async () => { envios += 1; return 1; });
+  assert.equal(envios, 0);
+  assert.equal(db.docs.get('pushFila/mencao-post-p1-u1').status, 'descartado');
+});
+
+test('marcação em comentário p/ terceiro envia', async () => {
+  // Comentário do sazon no post p1 (autor sazon) marcando @TyR: terceiro recebe.
+  const pedido = { id: 'mencao-comentario-c1-u1', tipo: 'mencao_comentario', actorUid: 'sazon', postId: 'p1', commentId: 'c1', destinoUid: 'u1', tentativas: 0 };
+  const db = fakeDbMencao(pedido); const destinos = [];
+  await processarFila({}, db, async (_e, uids) => { destinos.push(...uids); return 1; });
+  assert.deepEqual(destinos, ['u1']);
+});
+
+test('marcação em comentário p/ autor do post: descartada (já recebe o de comentário)', async () => {
+  const pedido = { id: 'mencao-comentario-c1-u1', tipo: 'mencao_comentario', actorUid: 'sazon', postId: 'p1', commentId: 'c1', destinoUid: 'u1', tentativas: 0 };
+  const db = fakeDbMencao(pedido);
+  const lerOriginal = db.ler.bind(db);
+  db.ler = async (caminho) => (caminho === 'posts/p1'
+    ? { authorUid: 'u1', text: 'post do TyR', likes: [] }
+    : lerOriginal(caminho));
+  let envios = 0;
+  await processarFila({}, db, async () => { envios += 1; return 1; });
+  assert.equal(envios, 0);
+  assert.equal(db.docs.get('pushFila/mencao-comentario-c1-u1').status, 'descartado');
+});
