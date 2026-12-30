@@ -18,6 +18,7 @@
 // Variáveis públicas (wrangler.toml): ONESIGNAL_APP_ID, FIREBASE_PROJECT_ID.
 
 const TIPOS = new Set(['evento', 'curtida_post', 'curtida_comentario', 'comentario',
+  'mencao_post', 'mencao_comentario',
   'mencao_todos_post', 'mencao_todos_comentario']);
 
 /* ---------------- textos (puros, testáveis) ---------------- */
@@ -52,6 +53,20 @@ export function montarNotificacao(tipo, d) {
         data: { postId: d.postId, commentId: d.commentId },
         url: `https://app.clanhydra.com.br/?post=${encodeURIComponent(d.postId)}&comment=${encodeURIComponent(d.commentId)}`,
       };
+    case 'mencao_post':
+      return {
+        titulo: 'Marcação na Hydra',
+        texto: `${d.actorNick} marcou você num post${d.trecho ? `: “${d.trecho}”` : ''}`,
+        data: { postId: d.postId },
+        url: `https://app.clanhydra.com.br/?post=${encodeURIComponent(d.postId)}`,
+      };
+    case 'mencao_comentario':
+      return {
+        titulo: 'Marcação na Hydra',
+        texto: `${d.actorNick} marcou você num comentário${d.trecho ? `: “${d.trecho}”` : ''}`,
+        data: { postId: d.postId, commentId: d.commentId },
+        url: `https://app.clanhydra.com.br/?post=${encodeURIComponent(d.postId)}&comment=${encodeURIComponent(d.commentId)}`,
+      };
     case 'mencao_todos_post':
       return {
         titulo: 'Marcação na Hydra',
@@ -81,6 +96,22 @@ export function montarNotificacao(tipo, d) {
 export function trecho(texto, max = 80) {
   const t = String(texto ?? '').replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+/** O texto marca @nick (nick inteiro, sem acento/caixa, fora de link)? */
+export function textoMencionaNick(texto, nick) {
+  if (!texto || !nick) return false;
+  const norm = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const semLinks = norm(texto).replace(/\b(?:https?:\/\/|www\.)[^\s<>"']+/gi, ' ');
+  const alvo = '@' + norm(nick);
+  let i = semLinks.indexOf(alvo);
+  while (i >= 0) {
+    const antes = i === 0 ? ' ' : semLinks[i - 1];
+    const depois = semLinks[i + alvo.length] ?? ' ';
+    if (/[\s(]/.test(antes) && !/[\p{L}\p{N}_]/u.test(depois)) return true;
+    i = semLinks.indexOf(alvo, i + 1);
+  }
+  return false;
 }
 
 export function formatarQuando(startsAt) {
@@ -339,6 +370,49 @@ async function processarPedido(env, db, pedido, enviar = enviarOneSignal) {
       trecho: trecho(alvo.text),
     });
     return { enviados: uids.length ? await enviar(env, uids, n, pedido.id) : 0 };
+  }
+
+  if (tipo === 'mencao_post' || tipo === 'mencao_comentario') {
+    // Marcação individual: destino vem do pedido, mas só recebe se o
+    // conteúdo real (do actor) marcar o nick ATUAL dele — pedido
+    // forjado apontando p/ qualquer uid não vira push.
+    const destino = pedido.destinoUid;
+    if (typeof destino !== 'string' || !destino || destino === actorUid) {
+      return { descartar: 'marcação sem destino válido' };
+    }
+    const alvo = tipo === 'mencao_post'
+      ? await db.ler(`posts/${pedido.postId}`)
+      : await db.ler(`comments/${pedido.commentId}`);
+    if (!alvo || alvo.authorUid !== actorUid
+      || (tipo === 'mencao_comentario' && alvo.postId !== pedido.postId)) {
+      return { descartar: 'marcação não confere' };
+    }
+    if (alvo.mencionaTodos === true) {
+      return { descartar: 'marcação com @todos: coberto pelo push de @todos' };
+    }
+    const destinoDoc = await db.ler(`users/${destino}`);
+    if (!destinoDoc || !textoMencionaNick(alvo.text, destinoDoc.nick)) {
+      return { descartar: 'texto não marca o destino' };
+    }
+    if (tipo === 'mencao_comentario') {
+      // Autor do post (ou do comentário raiz respondido) já recebe o
+      // push de comentário/resposta: não duplicar p/ a mesma pessoa.
+      let jaAvisado;
+      if (alvo.respostaA) {
+        const pai = await db.ler(`comments/${alvo.respostaA}`);
+        jaAvisado = pai?.authorUid;
+      } else {
+        const post = await db.ler(`posts/${pedido.postId}`);
+        jaAvisado = post?.authorUid;
+      }
+      if (destino === jaAvisado) return { descartar: 'destino já avisado pelo comentário' };
+    }
+    if (!(await podeReceber(db, destino))) return { descartar: 'destinatário sem notificações' };
+    const n = montarNotificacao(tipo, {
+      actorNick, postId: pedido.postId, commentId: pedido.commentId,
+      trecho: trecho(alvo.text),
+    });
+    return { enviados: await enviar(env, [destino], n, pedido.id) };
   }
 
   if (tipo === 'curtida_post' || tipo === 'curtida_comentario') {
